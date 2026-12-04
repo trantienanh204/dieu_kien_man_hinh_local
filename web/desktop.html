@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NexLink Studio — Phone ↔ Laptop Hub</title>
+  <link rel="stylesheet" href="/desktop.css" />
+</head>
+<body>
+  <div class="ambient-bg"></div>
+  <div class="app-shell">
+    <header class="topbar glass">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="4" width="14" height="10" rx="2"></rect>
+            <path d="M6 18h6"></path>
+            <rect x="16" y="7" width="6" height="12" rx="1.5"></rect>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">NexLink Studio <span class="badge-pro">PRO</span></div>
+          <div class="brand-sub" id="machineInfo">Đang kết nối máy chủ...</div>
+        </div>
+      </div>
+
+      <div class="telemetry-bar">
+        <div class="metric-pill">
+          <span class="dot" id="wsStatusDot"></span>
+          <span id="wsStatusText">Host Online</span>
+        </div>
+        <div class="metric-pill"><span>FPS</span><strong id="metricFps">0</strong></div>
+        <div class="metric-pill"><span>Băng thông</span><strong id="metricBw">0 KB/s</strong></div>
+        <div class="metric-pill"><span>Thiết bị</span><strong id="metricClients">0</strong></div>
+      </div>
+
+      <div class="top-actions">
+        <button class="btn btn-ghost" id="btnToggleHttps" title="Bật HTTPS LAN để dùng Camera/Screen Share trên trình duyệt điện thoại">🔒 Bật HTTPS LAN</button>
+        <button class="btn btn-primary" id="btnPauseStream">⏸ Tạm dừng Stream</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <section class="card glass pairing-card">
+          <div class="card-head">
+            <h3>Quét QR kết nối điện thoại</h3>
+            <span class="pin-badge" id="pinBadge">PIN: ----</span>
+          </div>
+
+          <div class="qr-wrap" id="qrContainer"></div>
+
+          <div class="field-row">
+            <label>Card mạng / IP</label>
+            <select id="ipSelect" class="input"></select>
+          </div>
+
+          <div class="url-box">
+            <input type="text" id="mobileUrlInput" class="input mono" readonly />
+            <button class="btn btn-sm btn-accent" id="btnCopyUrl">Copy</button>
+          </div>
+
+          <div class="pin-controls">
+            <button class="btn btn-sm btn-ghost" id="btnRotatePin">🎲 Đổi mã PIN</button>
+            <label class="switch-label">
+              <input type="checkbox" id="chkPinRequired" checked />
+              <span>Yêu cầu PIN</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card glass">
+          <div class="card-head">
+            <h3>Cấu hình chiếu Laptop → ĐT</h3>
+          </div>
+          <div class="preset-row">
+            <button class="chip" data-preset="smooth">⚡ Siêu mượt</button>
+            <button class="chip active" data-preset="balanced">⚖ Cân bằng</button>
+            <button class="chip" data-preset="sharp">💎 Siêu nét</button>
+          </div>
+
+          <div class="field-row">
+            <label>Màn hình chiếu</label>
+            <select id="monitorSelect" class="input"></select>
+          </div>
+
+          <div class="field-row">
+            <div class="label-between">
+              <label>Chất lượng JPEG</label>
+              <span id="qualityVal" class="mono">62%</span>
+            </div>
+            <input type="range" id="qualityRange" min="20" max="92" value="62" />
+          </div>
+
+          <div class="grid-2">
+            <div class="field-row">
+              <label>Độ phân giải</label>
+              <select id="maxWidthSelect" class="input">
+                <option value="854">480p (Siêu nhẹ)</option>
+                <option value="1280" selected>720p (HD)</option>
+                <option value="1600">900p (Nét)</option>
+                <option value="1920">1080p (Full HD)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label>FPS mục tiêu</label>
+              <select id="fpsSelect" class="input">
+                <option value="15">15 FPS</option>
+                <option value="24" selected>24 FPS</option>
+                <option value="30">30 FPS</option>
+                <option value="45">45 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <section class="card glass">
+          <div class="card-head">
+            <h3>Thiết bị đang kết nối</h3>
+          </div>
+          <div id="clientsList" class="clients-list">
+            <div class="empty-hint">Chưa có điện thoại kết nối. Quét QR ở trên để bắt đầu!</div>
+          </div>
+        </section>
+      </aside>
+
+      <section class="stage-area">
+        <nav class="tabs glass">
+          <button class="tab-btn active" data-tab="mirror">📱 Điều khiển &amp; Chiếu ĐT</button>
+          <button class="tab-btn" data-tab="files">📂 AirDrop File Hub</button>
+          <button class="tab-btn" data-tab="clipboard">📋 Universal Clipboard</button>
+          <button class="tab-btn" data-tab="adb">🔌 Cài đặt ADB / scrcpy</button>
+        </nav>
+
+        <div class="tab-panel active glass" id="tab-mirror">
+          <div class="phone-ctrl-banner" id="phoneCtrlBanner">
+            <div class="ctrl-left">
+              <span class="ctrl-title">🎮 Điều khiển Điện thoại từ Laptop:</span>
+              <select id="stageAdbDeviceSelect" class="input input-compact" style="width:auto; min-width:190px;">
+                <option value="">Đang quét thiết bị Android (USB/Wi-Fi)...</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="btnStageLaunchScrcpy" style="display:none;">🚀 Mở cửa sổ 60fps (scrcpy)</button>
+              <button class="btn btn-sm btn-accent" id="btnStageWebStream" style="display:none;">📺 Chiếu &amp; Chạm tại đây</button>
+              <button class="btn btn-sm btn-primary" id="btnStageInstallAdb" style="display:none;">⬇ Tải &amp; Cài ADB + scrcpy tự động</button>
+            </div>
+            <div class="ctrl-progress" id="adbInstallProgressText"></div>
+          </div>
+
+          <div class="wireless-adb-card" id="wirelessAdbCard" style="display:none;">
+            <div class="diag-warn" id="usbDiagWarn" style="display:none;"></div>
+            <div class="wireless-head">
+              <strong>📶 Kết nối Android Không Dây (Không cần cáp USB / Driver)</strong>
+              <span class="hint-inline">Android → Tùy chọn nhà phát triển → Gỡ lỗi không dây</span>
+            </div>
+            <div id="mdnsDetectedList" class="mdns-list"></div>
+            <div class="wireless-grid">
+              <div class="w-row">
+                <span class="w-step">1. Ghép đôi (lần đầu):</span>
+                <input type="text" id="stagePairHost" class="input input-compact mono" placeholder="IP:Cổng ghép đôi (vd 192.168.1.21:37123)" />
+                <input type="text" id="stagePairCode" class="input input-compact mono" style="max-width:110px;" placeholder="Mã 6 số" maxlength="6" />
+                <button class="btn btn-sm btn-accent" id="btnStagePair">🔗 Ghép đôi</button>
+              </div>
+              <div class="w-row">
+                <span class="w-step">2. Kết nối ĐT:</span>
+                <input type="text" id="stageConnectHost" class="input input-compact mono" placeholder="IP:Cổng kết nối (vd 192.168.1.21:40512)" />
+                <button class="btn btn-sm btn-primary" id="btnStageConnect">⚡ Kết nối</button>
+                <button class="btn btn-sm btn-ghost" id="btnStageRefreshAdb">↻ Quét lại</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage-toolbar">
+            <div class="stage-status">
+              <span class="dot" id="phoneMirrorDot"></span>
+              <span id="phoneMirrorLabel">Đang chờ luồng hình từ điện thoại...</span>
+            </div>
+            <div class="stage-actions">
+              <button class="btn btn-sm btn-ghost" id="btnMirrorFlip">⇄ Lật gương</button>
+              <button class="btn btn-sm btn-ghost" id="btnMirrorRotate">↻ Xoay 90°</button>
+              <button class="btn btn-sm btn-accent" id="btnMirrorSnapshot">📸 Chụp ảnh lưu PC</button>
+              <button class="btn btn-sm btn-ghost" id="btnMirrorFullscreen">⛶ Toàn màn hình</button>
+            </div>
+          </div>
+
+          <div class="mirror-viewport" id="mirrorViewport">
+            <canvas id="phoneMirrorCanvas"></canvas>
+            <div class="desk-ripple" id="deskRipple"></div>
+            <div class="mirror-empty" id="mirrorEmptyOverlay">
+              <div class="pulse-ring">📱</div>
+              <h2>Chiếu &amp; Điều khiển Điện thoại trên Laptop</h2>
+              <p><strong>1. Để điều khiển cảm ứng / chuột / phím Android:</strong> Bật <em>USB Debugging</em> trên Android, cắm cáp USB (hoặc kết nối ADB Wi-Fi), rồi bấm <strong>"🚀 Mở cửa sổ 60fps"</strong> hoặc <strong>"📺 Chiếu &amp; Chạm tại đây"</strong> ở thanh trên.</p>
+              <p><strong>2. Để xem Camera / Màn hình không cần cáp (iPhone &amp; Android):</strong> Mở tab <strong>"Chiếu ĐT → PC"</strong> trên điện thoại (iOS/trình duyệt web chỉ cho phép xem hình, không cho điều khiển cảm ứng từ xa).</p>
+              <p class="hint-sub" id="httpsHintText">Mẹo: Nhấn <strong>"🔒 Bật HTTPS LAN"</strong> ở góc trên nếu trình duyệt điện thoại yêu cầu HTTPS để mở Camera/Screen Share.</p>
+            </div>
+          </div>
+
+          <div class="adb-remote-dock" id="adbRemoteDock">
+            <div class="remote-keys">
+              <button class="btn btn-sm btn-ghost" data-adb-key="4" title="Back">◁ Back</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="3" title="Home">◯ Home</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="187" title="Recents">▢ Đa nhiệm</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="224" title="Wake">☀ Sáng MH</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="26" title="Power">⏻ Nguồn</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="24">🔊 Vol+</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="25">🔉 Vol-</button>
+              <button class="btn btn-sm btn-ghost" id="btnAdbSwipeUp">⬆ Vuốt lên</button>
+              <button class="btn btn-sm btn-ghost" id="btnAdbSwipeDown">⬇ Vuốt xuống</button>
+            </div>
+            <div class="remote-text-row">
+              <input type="text" id="adbTextInput" class="input input-compact" placeholder="Nhập chữ / link gửi thẳng vào Điện thoại..." />
+              <button class="btn btn-sm btn-accent" id="btnAdbSendText">⌨️ Gửi chữ</button>
+              <button class="btn btn-sm btn-ghost" data-adb-key="66">↵ Enter</button>
+              <button class="btn btn-sm btn-ghost" id="btnAdbOpenUrl">🌐 Mở Link trên ĐT</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-files">
+          <div class="files-grid">
+            <div class="file-col">
+              <div class="col-head">
+                <h4>📥 Nhận từ Điện thoại (ReceivedFiles)</h4>
+                <button class="btn btn-sm btn-ghost" id="btnOpenReceived">Mở thư mục</button>
+              </div>
+              <div id="receivedList" class="file-list"></div>
+            </div>
+
+            <div class="file-col">
+              <div class="col-head">
+                <h4>📤 Chia sẻ sang Điện thoại (SharedFiles)</h4>
+                <button class="btn btn-sm btn-ghost" id="btnOpenShared">Mở thư mục</button>
+              </div>
+              <div class="dropzone" id="sharedDropzone">
+                <input type="file" id="sharedFileInput" multiple hidden />
+                <div>Kéo thả file vào đây hoặc <span class="link-like">chọn file trên Laptop</span> để điện thoại tải xuống tức thì</div>
+              </div>
+              <div id="sharedList" class="file-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-clipboard">
+          <div class="clipboard-box">
+            <div class="col-head">
+              <h4>📋 Đồng bộ Clipboard 2 chiều theo thời gian thực</h4>
+              <div class="row-gap">
+                <button class="btn btn-sm btn-ghost" id="btnCopyClipLocal">Copy vào PC</button>
+                <button class="btn btn-sm btn-primary" id="btnPushClip">🚀 Đẩy sang Điện thoại</button>
+              </div>
+            </div>
+            <textarea id="clipTextarea" class="clip-textarea" placeholder="Copy bất kỳ văn bản/link nào trên Laptop hoặc Điện thoại sẽ tự động xuất hiện ở đây..."></textarea>
+            <div class="col-head" style="margin-top:14px;">
+              <h4>Lịch sử gần đây</h4>
+            </div>
+            <div id="clipHistory" class="clip-history"></div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-adb">
+          <div class="adb-panel">
+            <div class="adb-status-grid">
+              <div class="adb-card">
+                <div class="adb-label">ADB Engine</div>
+                <div class="adb-val" id="adbAvailText">Đang kiểm tra...</div>
+              </div>
+              <div class="adb-card">
+                <div class="adb-label">scrcpy 60fps Engine</div>
+                <div class="adb-val" id="scrcpyAvailText">Đang kiểm tra...</div>
+              </div>
+            </div>
+
+            <div class="col-head" style="margin-top:16px;">
+              <h4>Thiết bị Android qua USB / ADB Wi-Fi</h4>
+              <div class="row-gap">
+                <button class="btn btn-sm btn-primary" id="btnTabInstallAdb" style="display:none;">⬇ Tải &amp; Cài ADB + scrcpy tự động</button>
+                <button class="btn btn-sm btn-ghost" id="btnRefreshAdb">↻ Làm mới</button>
+              </div>
+            </div>
+            <div id="adbDevicesList" class="adb-devices"></div>
+
+            <div class="adb-controls">
+              <div class="field-row" style="flex:1;">
+                <label>Kết nối ADB Wi-Fi thủ công (IP:5555)</label>
+                <div class="url-box">
+                  <input type="text" id="adbWifiIp" class="input mono" placeholder="192.168.1.50:5555" />
+                  <button class="btn btn-sm btn-accent" id="btnAdbConnect">Kết nối</button>
+                </div>
+              </div>
+              <label class="switch-label" style="margin-top:20px;">
+                <input type="checkbox" id="chkScrcpyOff" />
+                <span>Tắt màn hình ĐT khi chiếu</span>
+              </label>
+            </div>
+
+            <div class="adb-guide">
+              <strong>Hướng dẫn nhanh chế độ Native Android 60fps:</strong>
+              <p>1. Nếu chưa có <code>adb.exe</code> và <code>scrcpy.exe</code>, hãy tải bản portable scrcpy (có sẵn adb) và giải nén vào thư mục <code>tools/</code> cạnh <code>NexLink.exe</code>.</p>
+              <p>2. Bật <em>USB Debugging</em> trên Android, cắm cáp USB rồi bấm <strong>Launch Native Mirror</strong> — hoặc bấm <strong>Bật ADB Wi-Fi</strong> để rút cáp dùng không dây!</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="/shared/qrcode.js"></script>
+  <script src="/desktop.js"></script>
+</body>
+</html>

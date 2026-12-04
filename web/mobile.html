@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#060a13" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>NexLink Mobile Studio</title>
+  <link rel="stylesheet" href="/mobile.css" />
+</head>
+<body>
+  <div class="pin-overlay" id="pinOverlay">
+    <div class="pin-card">
+      <div class="pin-logo">⚡</div>
+      <h2>NexLink Studio</h2>
+      <p id="pinPromptText">Nhập mã PIN 4 số trên màn hình Laptop</p>
+      <input type="tel" maxlength="4" id="pinInput" class="pin-input" placeholder="••••" inputmode="numeric" />
+      <button class="m-btn m-btn-primary" id="btnPinSubmit">Kết nối ngay</button>
+    </div>
+  </div>
+
+  <div class="mobile-shell">
+    <header class="hud-top" id="hudTop">
+      <div class="hud-left">
+        <span class="dot" id="mWsDot"></span>
+        <span id="mStatusText">Đang kết nối...</span>
+      </div>
+      <div class="hud-right">
+        <span class="pill" id="mLatencyPill">-- ms</span>
+        <span class="pill" id="mFpsPill">0 fps</span>
+        <button class="icon-btn" id="btnHudCollapse" title="Thu gọn thanh điều khiển">▾</button>
+      </div>
+    </header>
+
+    <button class="floating-pill" id="btnHudExpand" style="display:none;">⚡ HUD</button>
+
+    <main class="mode-stage">
+      <!-- Mode 1: Remote Screen -->
+      <section class="mode-view active" id="view-screen">
+        <div class="canvas-wrap" id="screenWrap">
+          <canvas id="pcCanvas"></canvas>
+          <div class="touch-ripple" id="touchRipple"></div>
+        </div>
+        <div class="screen-toolbar" id="screenToolbar">
+          <button class="t-btn" id="btnToggleKeyboard">⌨️ Phím</button>
+          <button class="t-btn" id="btnDragMode">✋ Kéo thả: Tắt</button>
+          <button class="t-btn" id="btnRightClickQuick">🖱️ Chuột phải</button>
+          <button class="t-btn" id="btnSwitchMonitor">🖥️ Đổi màn hình</button>
+          <button class="t-btn" id="btnMobileFullscreen">⛶ Full</button>
+        </div>
+        <div class="kbd-drawer" id="kbdDrawer" style="display:none;">
+          <div class="kbd-row">
+            <button class="k-btn" data-combo="ESC">Esc</button>
+            <button class="k-btn" data-combo="TAB">Tab</button>
+            <button class="k-btn" data-combo="WIN">Win</button>
+            <button class="k-btn" data-combo="CTRL+C">Copy</button>
+            <button class="k-btn" data-combo="CTRL+V">Paste</button>
+            <button class="k-btn" data-combo="ALT+TAB">Alt+Tab</button>
+          </div>
+          <div class="kbd-input-row">
+            <input type="text" id="remoteTextInput" class="m-input" placeholder="Gõ văn bản gửi lên Laptop..." />
+            <button class="m-btn m-btn-primary" id="btnSendText">Gửi</button>
+            <button class="k-btn" data-combo="BACKSPACE">⌫</button>
+            <button class="k-btn" data-combo="ENTER">↵</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mode 2: Trackpad -->
+      <section class="mode-view" id="view-trackpad">
+        <div class="tp-header">
+          <span>Bàn di chuột không dây • 1 ngón di, 2 ngón cuộn</span>
+          <label class="tp-sens">Nhạy: <input type="range" id="tpSensitivity" min="1" max="5" step="0.5" value="2.2" /></label>
+        </div>
+        <div class="trackpad-surface" id="trackpadSurface">
+          <div class="tp-hint">Chạm = Click trái • Chạm 2 ngón = Chuột phải</div>
+        </div>
+        <div class="tp-buttons">
+          <button class="m-btn m-btn-glass" id="btnTpLeft">Click Trái</button>
+          <button class="m-btn m-btn-glass" id="btnTpRight">Click Phải</button>
+        </div>
+        <div class="kbd-input-row" style="padding: 8px 12px;">
+          <input type="text" id="tpTextInput" class="m-input" placeholder="Gõ phím nhanh sang PC..." />
+          <button class="m-btn m-btn-primary" id="btnTpSendText">Gửi</button>
+          <button class="k-btn" data-combo="BACKSPACE">⌫</button>
+          <button class="k-btn" data-combo="ENTER">↵</button>
+        </div>
+      </section>
+
+      <!-- Mode 3: Stream Deck -->
+      <section class="mode-view" id="view-deck">
+        <div class="scroll-pad">
+          <h3 class="sec-title">Neon Stream Deck</h3>
+          <div class="deck-grid">
+            <button class="deck-btn cyan" data-macro="play_pause">⏯<span>Play / Pause</span></button>
+            <button class="deck-btn" data-macro="prev">⏮<span>Bài trước</span></button>
+            <button class="deck-btn" data-macro="next">⏭<span>Bài sau</span></button>
+            <button class="deck-btn" data-macro="vol_up">🔊<span>Tăng âm</span></button>
+            <button class="deck-btn" data-macro="vol_down">🔉<span>Giảm âm</span></button>
+            <button class="deck-btn" data-macro="vol_mute">🔇<span>Tắt tiếng</span></button>
+            <button class="deck-btn violet" data-macro="screenshot">📸<span>Chụp PC</span></button>
+            <button class="deck-btn" data-macro="show_desktop">🖥️<span>Desktop</span></button>
+            <button class="deck-btn" data-macro="task_view">🪟<span>Task View</span></button>
+            <button class="deck-btn" data-macro="alt_tab">⇄<span>Alt + Tab</span></button>
+            <button class="deck-btn" data-macro="copy">📄<span>Ctrl + C</span></button>
+            <button class="deck-btn" data-macro="paste">📋<span>Ctrl + V</span></button>
+            <button class="deck-btn" data-macro="undo">↩<span>Ctrl + Z</span></button>
+            <button class="deck-btn danger" data-macro="lock">🔒<span>Khóa PC</span></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mode 4: Phone -> Laptop Mirror / Camera -->
+      <section class="mode-view" id="view-cast">
+        <div class="scroll-pad">
+          <h3 class="sec-title">Chiếu Điện Thoại → Laptop Stage</h3>
+          <div class="warn-box" id="httpsWarnBox" style="display:none;">
+            <strong>Cần kết nối HTTPS cho Camera / Screen Share:</strong>
+            <p>Trình duyệt điện thoại chặn Camera/Chia sẻ màn hình qua HTTP thường. Hãy bấm <strong>"🔒 Bật HTTPS LAN"</strong> trên Dashboard Laptop rồi quét lại mã QR.</p>
+          </div>
+          <div class="cast-actions">
+            <button class="m-btn m-btn-primary" id="btnCastScreen">📲 Chia sẻ màn hình ĐT</button>
+            <button class="m-btn m-btn-glass" id="btnCastCamBack">📷 Camera Sau</button>
+            <button class="m-btn m-btn-glass" id="btnCastCamFront">🤳 Camera Trước</button>
+            <button class="m-btn m-btn-danger" id="btnCastStop" style="display:none;">⏹ Dừng chiếu</button>
+          </div>
+          <div class="cast-preview-wrap">
+            <video id="castVideo" autoplay playsinline muted></video>
+            <canvas id="castCanvas" hidden></canvas>
+            <div class="cast-status" id="castStatusText">Chưa phát luồng lên Laptop</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mode 5: AirDrop File Hub -->
+      <section class="mode-view" id="view-files">
+        <div class="scroll-pad">
+          <h3 class="sec-title">📤 Gửi file lên Laptop</h3>
+          <label class="upload-card">
+            <input type="file" id="mobileUploadInput" multiple hidden />
+            <div>📎 Chạm để chọn Ảnh / Video / Tài liệu gửi thẳng sang PC</div>
+          </label>
+          <div id="uploadStatus" class="upload-status"></div>
+
+          <h3 class="sec-title" style="margin-top:18px;">📥 File từ Laptop chia sẻ</h3>
+          <div id="mobileSharedList" class="m-file-list"></div>
+        </div>
+      </section>
+
+      <!-- Mode 6: Universal Clipboard -->
+      <section class="mode-view" id="view-clip">
+        <div class="scroll-pad">
+          <h3 class="sec-title">📋 Đồng bộ Clipboard 2 chiều</h3>
+          <textarea id="mobileClipText" class="m-textarea" placeholder="Nội dung clipboard..."></textarea>
+          <div class="cast-actions">
+            <button class="m-btn m-btn-primary" id="btnMobilePushClip">🚀 Gửi lên PC</button>
+            <button class="m-btn m-btn-glass" id="btnMobileCopyClip">📋 Copy về ĐT</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-dock" id="bottomDock">
+      <button class="dock-btn active" data-mode="screen">🖥️<span>Màn hình</span></button>
+      <button class="dock-btn" data-mode="trackpad">🖱️<span>Trackpad</span></button>
+      <button class="dock-btn" data-mode="deck">🎛️<span>Deck</span></button>
+      <button class="dock-btn" data-mode="cast">📡<span>Chiếu ĐT</span></button>
+      <button class="dock-btn" data-mode="files">📂<span>Files</span></button>
+      <button class="dock-btn" data-mode="clip">📋<span>Clip</span></button>
+    </nav>
+  </div>
+
+  <div class="m-toast" id="mToast"></div>
+  <script src="/mobile.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "NexLink Studio",
+  "short_name": "NexLink",
+  "description": "Bidirectional Phone <-> Laptop Screen, Trackpad, Stream Deck & File Hub",
+  "start_url": "/mobile",
+  "display": "standalone",
+  "background_color": "#060a13",
+  "theme_color": "#060a13",
+  "orientation": "any"
+}

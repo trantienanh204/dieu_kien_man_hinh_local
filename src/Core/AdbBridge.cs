@@ -1,0 +1,666 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Microsoft.Win32;
+using NexLink.Net;
+
+namespace NexLink.Core
+{
+    public class AdbMdnsService
+    {
+        public string Name { get; set; }
+        public string ServiceType { get; set; }
+        public string HostPort { get; set; }
+        public bool IsPairing { get; set; }
+    }
+
+    public class AdbDeviceInfo
+    {
+        public string Serial { get; set; }
+        public string State { get; set; }
+        public string Model { get; set; }
+        public string Transport { get; set; }
+        public int ScreenWidth { get; set; }
+        public int ScreenHeight { get; set; }
+    }
+
+    public class AdbStatusSnapshot
+    {
+        public bool AdbAvailable { get; set; }
+        public string AdbPath { get; set; }
+        public bool ScrcpyAvailable { get; set; }
+        public string ScrcpyPath { get; set; }
+        public List<AdbDeviceInfo> Devices { get; set; }
+        public List<AdbMdnsService> MdnsServices { get; set; }
+        public string UsbDiagnostic { get; set; }
+        public bool MirrorRunning { get; set; }
+        public bool WebStreamRunning { get; set; }
+        public bool Installing { get; set; }
+        public int InstallProgress { get; set; }
+        public string LastMessage { get; set; }
+    }
+
+    public delegate void AdbFrameCallback(byte[] packet);
+    public delegate void AdbInstallProgressCallback(bool installing, int percent, string message);
+
+    /// <summary>
+    /// Native Android USB/Wi-Fi bridge: auto-installs scrcpy+adb, queries devices,
+    /// launches 60fps scrcpy, streams live preview, and injects touch/key/text inputs.
+    /// </summary>
+    public class AdbBridge
+    {
+        private readonly string _baseDir;
+        private Process _scrcpyProcess;
+        private string _lastMessage = "";
+        private volatile bool _installing = false;
+        private volatile int _installProgress = 0;
+        private volatile bool _webStreamRunning = false;
+        private Thread _webStreamThread;
+        private readonly Dictionary<string, Size> _sizeCache = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
+
+        public AdbBridge(string baseDir)
+        {
+            _baseDir = baseDir;
+        }
+
+        public string FindExecutable(string exeName)
+        {
+            string toolsDir = Path.Combine(_baseDir, "tools");
+            if (Directory.Exists(toolsDir))
+            {
+                try
+                {
+                    string[] found = Directory.GetFiles(toolsDir, exeName, SearchOption.AllDirectories);
+                    if (found != null && found.Length > 0) return found[0];
+                }
+                catch { }
+            }
+
+            string androidSdk = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Android", "Sdk", "platform-tools", exeName);
+            if (File.Exists(androidSdk)) return androidSdk;
+
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string[] dirs = pathEnv.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                try
+                {
+                    string candidate = Path.Combine(dirs[i].Trim(), exeName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        public AdbStatusSnapshot GetStatus()
+        {
+            string adbPath = FindExecutable("adb.exe");
+            string scrcpyPath = FindExecutable("scrcpy.exe");
+            List<AdbDeviceInfo> devices = new List<AdbDeviceInfo>();
+            List<AdbMdnsService> mdns = new List<AdbMdnsService>();
+
+            if (!string.IsNullOrEmpty(adbPath))
+            {
+                string output = RunCommand(adbPath, "devices -l", 3000);
+                devices = ParseDevices(output);
+                for (int i = 0; i < devices.Count; i++)
+                {
+                    if (devices[i].State == "device")
+                    {
+                        Size sz = GetScreenSize(adbPath, devices[i].Serial);
+                        devices[i].ScreenWidth = sz.Width;
+                        devices[i].ScreenHeight = sz.Height;
+                    }
+                }
+                string mdnsOut = RunCommand(adbPath, "mdns services", 2500);
+                mdns = ParseMdnsServices(mdnsOut);
+            }
+
+            string usbDiag = devices.Count == 0 ? DetectUsbAdbDriverIssue() : "";
+
+            bool mirrorRunning = _scrcpyProcess != null && !_scrcpyProcess.HasExited;
+            return new AdbStatusSnapshot
+            {
+                AdbAvailable = !string.IsNullOrEmpty(adbPath),
+                AdbPath = adbPath ?? "",
+                ScrcpyAvailable = !string.IsNullOrEmpty(scrcpyPath),
+                ScrcpyPath = scrcpyPath ?? "",
+                Devices = devices,
+                MdnsServices = mdns,
+                UsbDiagnostic = usbDiag,
+                MirrorRunning = mirrorRunning,
+                WebStreamRunning = _webStreamRunning,
+                Installing = _installing,
+                InstallProgress = _installProgress,
+                LastMessage = _lastMessage
+            };
+        }
+
+        public bool StartAutoInstall(AdbInstallProgressCallback onProgress)
+        {
+            if (_installing) return false;
+            _installing = true;
+            _installProgress = 2;
+            _lastMessage = "Đang tìm phiên bản scrcpy + adb mới nhất từ GitHub...";
+            if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                    string apiJson;
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers[HttpRequestHeader.UserAgent] = "NexLinkStudio/1.0";
+                        wc.Encoding = Encoding.UTF8;
+                        apiJson = wc.DownloadString("https://api.github.com/repos/Genymobile/scrcpy/releases/latest");
+                    }
+
+                    string downloadUrl = ExtractWin64ZipUrl(apiJson);
+                    if (string.IsNullOrEmpty(downloadUrl))
+                    {
+                        throw new Exception("Không tìm thấy gói scrcpy-win64 trong bản phát hành mới nhất.");
+                    }
+
+                    string toolsDir = Path.Combine(_baseDir, "tools");
+                    Directory.CreateDirectory(toolsDir);
+                    string zipPath = Path.Combine(toolsDir, "scrcpy-win64.zip");
+                    string extractDir = Path.Combine(toolsDir, "scrcpy");
+
+                    _installProgress = 10;
+                    _lastMessage = "Đang tải gói scrcpy + adb...";
+                    if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(downloadUrl);
+                    req.UserAgent = "NexLinkStudio/1.0";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream rs = resp.GetResponseStream())
+                    using (FileStream fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write))
+                    {
+                        long total = resp.ContentLength;
+                        byte[] buf = new byte[32768];
+                        long readSum = 0;
+                        int lastPct = 10;
+                        int n;
+                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            fs.Write(buf, 0, n);
+                            readSum += n;
+                            if (total > 0)
+                            {
+                                int pct = 10 + (int)((readSum * 75L) / total);
+                                if (pct != lastPct)
+                                {
+                                    lastPct = pct;
+                                    _installProgress = pct;
+                                    _lastMessage = string.Format("Đang tải scrcpy + adb ({0}%)...", pct);
+                                    if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+                                }
+                            }
+                        }
+                    }
+
+                    _installProgress = 90;
+                    _lastMessage = "Đang giải nén vào tools/scrcpy...";
+                    if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+
+                    if (Directory.Exists(extractDir))
+                    {
+                        Directory.Delete(extractDir, true);
+                    }
+                    ZipFile.ExtractToDirectory(zipPath, extractDir);
+                    try { File.Delete(zipPath); } catch { }
+
+                    _installProgress = 100;
+                    _lastMessage = "Cài đặt ADB + scrcpy thành công! Hãy cắm cáp USB và bật USB Debugging.";
+                }
+                catch (Exception ex)
+                {
+                    _lastMessage = "Lỗi tải ADB/scrcpy: " + ex.Message;
+                }
+                finally
+                {
+                    _installing = false;
+                    if (onProgress != null) onProgress(false, _installProgress, _lastMessage);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+            return true;
+        }
+
+        public static string ExtractWin64ZipUrl(string releaseJson)
+        {
+            if (string.IsNullOrEmpty(releaseJson)) return null;
+            Match m = Regex.Match(releaseJson, @"https://[^""'\s]+scrcpy-win64[^""'\s]*\.zip", RegexOptions.IgnoreCase);
+            return m.Success ? m.Value : null;
+        }
+
+        public bool LaunchScrcpy(string serial, int maxSize, int maxFps, bool turnScreenOff)
+        {
+            string scrcpyPath = FindExecutable("scrcpy.exe");
+            if (string.IsNullOrEmpty(scrcpyPath))
+            {
+                _lastMessage = "Chưa có scrcpy.exe. Hãy bấm nút Tải & Cài tự động.";
+                return false;
+            }
+
+            try
+            {
+                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                {
+                    _scrcpyProcess.Kill();
+                }
+            }
+            catch { }
+
+            StringBuilder args = new StringBuilder();
+            if (!string.IsNullOrEmpty(serial))
+            {
+                args.AppendFormat("-s \"{0}\" ", serial);
+            }
+            if (maxSize > 0)
+            {
+                args.AppendFormat("--max-size={0} ", maxSize);
+            }
+            if (maxFps > 0)
+            {
+                args.AppendFormat("--max-fps={0} ", maxFps);
+            }
+            if (turnScreenOff)
+            {
+                args.Append("--turn-screen-off ");
+            }
+            args.Append("--window-title=\"NexLink Android Control (60fps)\"");
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = scrcpyPath;
+                psi.Arguments = args.ToString();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = false;
+                psi.WorkingDirectory = Path.GetDirectoryName(scrcpyPath);
+                _scrcpyProcess = Process.Start(psi);
+                _lastMessage = "Đã mở cửa sổ điều khiển Android 60fps!";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastMessage = "Không mở được scrcpy: " + ex.Message;
+                return false;
+            }
+        }
+
+        public void StartWebMirror(string serial, AdbFrameCallback onFrame)
+        {
+            StopWebMirror();
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return;
+
+            _webStreamRunning = true;
+            _webStreamThread = new Thread(delegate()
+            {
+                while (_webStreamRunning)
+                {
+                    try
+                    {
+                        int w, h;
+                        byte[] jpg = CaptureJpegViaAdb(adbPath, serial, out w, out h);
+                        if (jpg != null && jpg.Length > 0 && onFrame != null)
+                        {
+                            uint ts = (uint)(Environment.TickCount & 0x7FFFFFFF);
+                            byte[] pkt = Protocol.PackMediaFrame(Protocol.FRAME_PHONE_MIRROR, w, h, ts, jpg);
+                            onFrame(pkt);
+                        }
+                    }
+                    catch
+                    {
+                        Thread.Sleep(300);
+                    }
+                    Thread.Sleep(80);
+                }
+            });
+            _webStreamThread.IsBackground = true;
+            _webStreamThread.Start();
+        }
+
+        public void StopWebMirror()
+        {
+            _webStreamRunning = false;
+        }
+
+        public bool SendTap(string serial, double normX, double normY)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return false;
+            Size sz = GetScreenSize(adbPath, serial);
+            int x = Math.Max(0, Math.Min(sz.Width - 1, (int)Math.Round(normX * sz.Width)));
+            int y = Math.Max(0, Math.Min(sz.Height - 1, (int)Math.Round(normY * sz.Height)));
+            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input tap {0} {1}", x, y));
+            return true;
+        }
+
+        public bool SendSwipe(string serial, double nx1, double ny1, double nx2, double ny2, int durationMs)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return false;
+            Size sz = GetScreenSize(adbPath, serial);
+            int x1 = Math.Max(0, Math.Min(sz.Width - 1, (int)Math.Round(nx1 * sz.Width)));
+            int y1 = Math.Max(0, Math.Min(sz.Height - 1, (int)Math.Round(ny1 * sz.Height)));
+            int x2 = Math.Max(0, Math.Min(sz.Width - 1, (int)Math.Round(nx2 * sz.Width)));
+            int y2 = Math.Max(0, Math.Min(sz.Height - 1, (int)Math.Round(ny2 * sz.Height)));
+            int dur = Math.Max(80, Math.Min(1500, durationMs));
+            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input swipe {0} {1} {2} {3} {4}", x1, y1, x2, y2, dur));
+            return true;
+        }
+
+        public bool SendKeyEvent(string serial, int keyCode)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return false;
+            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input keyevent {0}", keyCode));
+            return true;
+        }
+
+        public bool SendText(string serial, string text)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(text)) return false;
+            string escaped = EscapeAdbInputText(text);
+            RunCommandAsync(adbPath, SerialArg(serial) + "shell input text \"" + escaped + "\"");
+            return true;
+        }
+
+        public bool OpenUrl(string serial, string url)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(url)) return false;
+            string safe = url.Trim().Replace("\"", "");
+            RunCommandAsync(adbPath, SerialArg(serial) + "shell am start -a android.intent.action.VIEW -d \"" + safe + "\"");
+            return true;
+        }
+
+        public static string EscapeAdbInputText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == ' ') sb.Append("%s");
+                else if ("\\&|;()<>*$`'\"".IndexOf(c) >= 0) sb.Append('\\').Append(c);
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        public static Size ParseWmSize(string output)
+        {
+            if (!string.IsNullOrEmpty(output))
+            {
+                MatchCollection matches = Regex.Matches(output, @"(\d+)x(\d+)");
+                if (matches.Count > 0)
+                {
+                    Match last = matches[matches.Count - 1];
+                    int w, h;
+                    if (int.TryParse(last.Groups[1].Value, out w) && int.TryParse(last.Groups[2].Value, out h) && w > 0 && h > 0)
+                    {
+                        return new Size(w, h);
+                    }
+                }
+            }
+            return new Size(1080, 2400);
+        }
+
+        public Size GetScreenSize(string adbPath, string serial)
+        {
+            string key = serial ?? "default";
+            lock (_sizeCache)
+            {
+                Size cached;
+                if (_sizeCache.TryGetValue(key, out cached)) return cached;
+            }
+            string outStr = RunCommand(adbPath, SerialArg(serial) + "shell wm size", 2000);
+            Size sz = ParseWmSize(outStr);
+            lock (_sizeCache)
+            {
+                _sizeCache[key] = sz;
+            }
+            return sz;
+        }
+
+        public string EnableWirelessAdb(string serial)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
+            string res = RunCommand(adbPath, SerialArg(serial) + "tcpip 5555", 5000);
+            _lastMessage = res.Trim();
+            return _lastMessage;
+        }
+
+        public string ConnectWirelessAdb(string hostPort)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
+            if (string.IsNullOrEmpty(hostPort)) return "Host/IP required.";
+            string target = hostPort.Contains(":") ? hostPort.Trim() : (hostPort.Trim() + ":5555");
+            string res = RunCommand(adbPath, string.Format("connect \"{0}\"", target), 6000);
+            _lastMessage = res.Trim();
+            return _lastMessage;
+        }
+
+        public string PairWirelessAdb(string hostPort, string pairingCode)
+        {
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
+            if (string.IsNullOrEmpty(hostPort) || string.IsNullOrEmpty(pairingCode))
+            {
+                return "Cần nhập đủ IP:Cổng và Mã ghép đôi 6 số.";
+            }
+            string target = hostPort.Trim().Replace("\"", "");
+            string code = pairingCode.Trim().Replace("\"", "");
+            string res = RunCommand(adbPath, string.Format("pair \"{0}\" \"{1}\"", target, code), 8000);
+            _lastMessage = res.Trim();
+            return _lastMessage;
+        }
+
+        public static List<AdbMdnsService> ParseMdnsServices(string mdnsOutput)
+        {
+            List<AdbMdnsService> list = new List<AdbMdnsService>();
+            if (string.IsNullOrEmpty(mdnsOutput)) return list;
+            string[] lines = mdnsOutput.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith("List of discovered", StringComparison.OrdinalIgnoreCase)) continue;
+                string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 3)
+                {
+                    string svcType = parts[1];
+                    list.Add(new AdbMdnsService
+                    {
+                        Name = parts[0],
+                        ServiceType = svcType,
+                        HostPort = parts[2],
+                        IsPairing = svcType.IndexOf("pairing", StringComparison.OrdinalIgnoreCase) >= 0
+                    });
+                }
+            }
+            return list;
+        }
+
+        public static string DetectUsbAdbDriverIssue()
+        {
+            try
+            {
+                using (RegistryKey usbRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB"))
+                {
+                    if (usbRoot == null) return "";
+                    string[] vidKeys = usbRoot.GetSubKeyNames();
+                    for (int i = 0; i < vidKeys.Length; i++)
+                    {
+                        if (!vidKeys[i].StartsWith("VID_", StringComparison.OrdinalIgnoreCase)) continue;
+                        using (RegistryKey vidKey = usbRoot.OpenSubKey(vidKeys[i]))
+                        {
+                            if (vidKey == null) continue;
+                            string[] instKeys = vidKey.GetSubKeyNames();
+                            for (int j = 0; j < instKeys.Length; j++)
+                            {
+                                using (RegistryKey inst = vidKey.OpenSubKey(instKeys[j]))
+                                {
+                                    if (inst == null) continue;
+                                    string friendly = (inst.GetValue("FriendlyName") ?? "").ToString();
+                                    string svc = (inst.GetValue("Service") ?? "").ToString();
+                                    if (string.Equals(friendly, "ADB Interface", StringComparison.OrdinalIgnoreCase) &&
+                                        string.Equals(svc, "WINUSB", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        using (RegistryKey dp = inst.OpenSubKey("Device Parameters"))
+                                        {
+                                            object guids = dp != null ? dp.GetValue("DeviceInterfaceGUIDs") : null;
+                                            if (guids == null)
+                                            {
+                                                return "Windows đang nhận cổng USB 'ADB Interface' bằng WinUsb mặc định (chưa có Android USB Driver nên adb không đọc được). Khuyên dùng Kết nối Không dây (Wireless Debugging) ngay bên dưới — không cần driver hay cáp USB!";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        public static List<AdbDeviceInfo> ParseDevices(string adbOutput)
+        {
+            List<AdbDeviceInfo> list = new List<AdbDeviceInfo>();
+            if (string.IsNullOrEmpty(adbOutput)) return list;
+
+            string[] lines = adbOutput.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase)) continue;
+                if (line.StartsWith("*")) continue;
+
+                string[] tokens = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length >= 2)
+                {
+                    AdbDeviceInfo info = new AdbDeviceInfo();
+                    info.Serial = tokens[0];
+                    info.State = tokens[1];
+                    info.Model = "Android Device";
+                    info.Transport = tokens[0].Contains(":") ? "Wi-Fi" : "USB";
+                    for (int t = 2; t < tokens.Length; t++)
+                    {
+                        if (tokens[t].StartsWith("model:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            info.Model = tokens[t].Substring(6).Replace('_', ' ');
+                        }
+                    }
+                    list.Add(info);
+                }
+            }
+            return list;
+        }
+
+        private static byte[] CaptureJpegViaAdb(string adbPath, string serial, out int outW, out int outH)
+        {
+            outW = 0;
+            outH = 0;
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = adbPath;
+            psi.Arguments = SerialArg(serial) + "exec-out screencap -p";
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.CreateNoWindow = true;
+            using (Process p = Process.Start(psi))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                p.StandardOutput.BaseStream.CopyTo(ms);
+                p.WaitForExit(3000);
+                byte[] pngBytes = ms.ToArray();
+                if (pngBytes.Length < 100) return null;
+
+                using (MemoryStream inMs = new MemoryStream(pngBytes))
+                using (Image src = Image.FromStream(inMs))
+                {
+                    int maxH = 960;
+                    int dstW = src.Width;
+                    int dstH = src.Height;
+                    if (dstH > maxH)
+                    {
+                        dstH = maxH;
+                        dstW = Math.Max(1, (int)Math.Round(src.Width * ((double)maxH / src.Height)));
+                    }
+                    outW = dstW;
+                    outH = dstH;
+
+                    using (Bitmap bmp = new Bitmap(dstW, dstH))
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.DrawImage(src, 0, 0, dstW, dstH);
+                        using (MemoryStream outMs = new MemoryStream())
+                        {
+                            bmp.Save(outMs, ImageFormat.Jpeg);
+                            return outMs.ToArray();
+                        }
+                    }
+                }
+            }
+        }
+
+        private static string SerialArg(string serial)
+        {
+            return string.IsNullOrEmpty(serial) ? "" : string.Format("-s \"{0}\" ", serial);
+        }
+
+        private static void RunCommandAsync(string exe, string args)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                RunCommand(exe, args, 3000);
+            });
+        }
+
+        private static string RunCommand(string exe, string args, int timeoutMs)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.CreateNoWindow = true;
+                using (Process p = Process.Start(psi))
+                {
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit(timeoutMs);
+                    return string.IsNullOrEmpty(stdout) ? stderr : stdout;
+                }
+            }
+            catch (Exception ex)
+            {
+                return ex.Message;
+            }
+        }
+    }
+}

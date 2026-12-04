@@ -1,0 +1,27 @@
+# Build outputs & runtime artifacts (rebuilt via build.bat / start.bat)
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+
+# Runtime user data, received/shared files & local TLS certificates
+data/
+ReceivedFiles/
+SharedFiles/
+*.pfx
+*.key
+*.crt
+
+# Downloaded third-party tools (adb / scrcpy)
+tools/
+*.zip
+
+# IDE / OS / temp files
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+Thumbs.db
+Desktop.ini
