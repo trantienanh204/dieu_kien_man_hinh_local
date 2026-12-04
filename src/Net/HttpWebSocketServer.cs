@@ -21,9 +21,12 @@ namespace NexLink.Net
         public string RemoteIp { get; set; }
         public DateTime ConnectedAtUtc { get; set; }
         public bool WantsStream { get; set; }
+        public bool WantsAudio { get; set; }
+        public bool IsReadOnly { get; set; }
         public bool IsClosed { get; set; }
         public long BytesSent { get; set; }
         public long FramesSent { get; set; }
+        public HashSet<ushort> HeldKeys { get; set; }
         internal Stream NetStream { get; set; }
         internal object WriteLock { get; set; }
     }
@@ -79,6 +82,7 @@ namespace NexLink.Net
     }
 
     public delegate HttpResponseData HttpRouteHandler(HttpRequestData req);
+    public delegate bool HttpStreamHandler(HttpRequestData req, Stream stream);
     public delegate void WsConnectedHandler(WsClient client, HttpRequestData req);
     public delegate void WsTextMessageHandler(WsClient client, string message);
     public delegate void WsBinaryMessageHandler(WsClient client, byte[] data);
@@ -104,6 +108,7 @@ namespace NexLink.Net
         private readonly List<WsClient> _clients = new List<WsClient>();
 
         public HttpRouteHandler OnHttpRequest { get; set; }
+        public HttpStreamHandler OnHttpStream { get; set; }
         public WsConnectedHandler OnWsConnected { get; set; }
         public WsTextMessageHandler OnWsText { get; set; }
         public WsBinaryMessageHandler OnWsBinary { get; set; }
@@ -229,6 +234,45 @@ namespace NexLink.Net
             }
         }
 
+        public bool DisconnectClient(string clientId)
+        {
+            WsClient target = null;
+            lock (_clientsLock)
+            {
+                for (int i = 0; i < _clients.Count; i++)
+                {
+                    if (string.Equals(_clients[i].Id, clientId, StringComparison.Ordinal))
+                    {
+                        target = _clients[i];
+                        break;
+                    }
+                }
+            }
+            if (target == null) return false;
+            try { SendText(target, "{\"type\":\"kicked\",\"reason\":\"Ngắt kết nối từ Laptop\"}"); } catch { }
+            target.IsClosed = true;
+            try { if (target.NetStream != null) target.NetStream.Close(); } catch { }
+            return true;
+        }
+
+        public int DisconnectAllMobiles()
+        {
+            List<WsClient> targets = GetClientsSnapshot();
+            int count = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                WsClient c = targets[i];
+                if (!c.IsClosed && string.Equals(c.Role, "mobile", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { SendText(c, "{\"type\":\"kicked\",\"reason\":\"Ngắt toàn bộ thiết bị & Đổi PIN\"}"); } catch { }
+                    c.IsClosed = true;
+                    try { if (c.NetStream != null) c.NetStream.Close(); } catch { }
+                    count++;
+                }
+            }
+            return count;
+        }
+
         public void BroadcastText(string roleFilter, string jsonText)
         {
             byte[] payload = Encoding.UTF8.GetBytes(jsonText ?? "");
@@ -263,6 +307,19 @@ namespace NexLink.Net
                     c.FramesSent++;
                     c.BytesSent += data.Length;
                 }
+            }
+        }
+
+        public void BroadcastAudioBinary(byte[] data)
+        {
+            if (data == null) return;
+            List<WsClient> targets = GetClientsSnapshot();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                WsClient c = targets[i];
+                if (c.IsClosed || !c.WantsAudio) continue;
+                if (!string.Equals(c.Role, "mobile", StringComparison.OrdinalIgnoreCase)) continue;
+                SendWsFrame(c, 0x02, data);
             }
         }
 
@@ -336,6 +393,12 @@ namespace NexLink.Net
                     return;
                 }
 
+                if (OnHttpStream != null && OnHttpStream(req, stream))
+                {
+                    tcp.Close();
+                    return;
+                }
+
                 HttpResponseData resp = OnHttpRequest != null
                     ? OnHttpRequest(req)
                     : HttpResponseData.Text(404, "Not Found", "text/plain");
@@ -395,6 +458,7 @@ namespace NexLink.Net
                 ConnectedAtUtc = DateTime.UtcNow,
                 WantsStream = string.Equals(role, "mobile", StringComparison.OrdinalIgnoreCase),
                 IsClosed = false,
+                HeldKeys = new HashSet<ushort>(),
                 NetStream = stream,
                 WriteLock = new object()
             };

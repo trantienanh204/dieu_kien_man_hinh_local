@@ -342,6 +342,55 @@ namespace NexLink.Core
             _webStreamRunning = false;
         }
 
+        public void StopScrcpy()
+        {
+            try
+            {
+                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                {
+                    _scrcpyProcess.Kill();
+                }
+            }
+            catch { }
+            _scrcpyProcess = null;
+        }
+
+        public bool TryGetScrcpyWindow(out IntPtr hwnd)
+        {
+            hwnd = IntPtr.Zero;
+            try
+            {
+                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                {
+                    _scrcpyProcess.Refresh();
+                    hwnd = _scrcpyProcess.MainWindowHandle;
+                    return hwnd != IntPtr.Zero;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public string DisconnectDevice(string serial)
+        {
+            StopWebMirror();
+            StopScrcpy();
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath))
+            {
+                _lastMessage = "Đã dừng điều khiển.";
+                return _lastMessage;
+            }
+            if (!string.IsNullOrEmpty(serial) && serial.Contains(":"))
+            {
+                string res = RunCommand(adbPath, string.Format("disconnect \"{0}\"", serial.Trim()), 4000);
+                _lastMessage = string.IsNullOrEmpty(res.Trim()) ? "Đã ngắt kết nối ADB Wi-Fi." : res.Trim();
+                return _lastMessage;
+            }
+            _lastMessage = "Đã dừng chế độ điều khiển. (Nếu cắm cáp USB, có thể rút cáp hoặc chọn thiết bị khác).";
+            return _lastMessage;
+        }
+
         public bool SendTap(string serial, double normX, double normY)
         {
             string adbPath = FindExecutable("adb.exe");
@@ -451,19 +500,30 @@ namespace NexLink.Core
             return _lastMessage;
         }
 
-        public string ConnectWirelessAdb(string hostPort)
+        public string ConnectWirelessAdb(string hostPort, out bool ok)
         {
+            ok = false;
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
-            if (string.IsNullOrEmpty(hostPort)) return "Host/IP required.";
+            if (string.IsNullOrEmpty(hostPort)) return "Cần nhập IP:Cổng kết nối.";
             string target = hostPort.Contains(":") ? hostPort.Trim() : (hostPort.Trim() + ":5555");
             string res = RunCommand(adbPath, string.Format("connect \"{0}\"", target), 6000);
             _lastMessage = res.Trim();
+            ok = _lastMessage.IndexOf("connected to", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                 _lastMessage.IndexOf("cannot connect", StringComparison.OrdinalIgnoreCase) < 0 &&
+                 _lastMessage.IndexOf("failed", StringComparison.OrdinalIgnoreCase) < 0;
             return _lastMessage;
         }
 
-        public string PairWirelessAdb(string hostPort, string pairingCode)
+        public string ConnectWirelessAdb(string hostPort)
         {
+            bool ok;
+            return ConnectWirelessAdb(hostPort, out ok);
+        }
+
+        public string PairWirelessAdb(string hostPort, string pairingCode, out bool ok)
+        {
+            ok = false;
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
             if (string.IsNullOrEmpty(hostPort) || string.IsNullOrEmpty(pairingCode))
@@ -474,7 +534,14 @@ namespace NexLink.Core
             string code = pairingCode.Trim().Replace("\"", "");
             string res = RunCommand(adbPath, string.Format("pair \"{0}\" \"{1}\"", target, code), 8000);
             _lastMessage = res.Trim();
+            ok = _lastMessage.IndexOf("Successfully paired", StringComparison.OrdinalIgnoreCase) >= 0;
             return _lastMessage;
+        }
+
+        public string PairWirelessAdb(string hostPort, string pairingCode)
+        {
+            bool ok;
+            return PairWirelessAdb(hostPort, pairingCode, out ok);
         }
 
         public static List<AdbMdnsService> ParseMdnsServices(string mdnsOutput)
@@ -648,6 +715,8 @@ namespace NexLink.Core
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
                 psi.CreateNoWindow = true;
                 using (Process p = Process.Start(psi))
                 {

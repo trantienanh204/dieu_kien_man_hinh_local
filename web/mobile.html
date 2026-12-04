@@ -30,11 +30,12 @@
       <div class="hud-right">
         <span class="pill" id="mLatencyPill">-- ms</span>
         <span class="pill" id="mFpsPill">0 fps</span>
+        <button class="icon-btn" id="btnMobileDisconnect" title="Ngắt kết nối hoặc đổi Laptop khác">🚪 Thoát</button>
         <button class="icon-btn" id="btnHudCollapse" title="Thu gọn thanh điều khiển">▾</button>
       </div>
     </header>
 
-    <button class="floating-pill" id="btnHudExpand" style="display:none;">⚡ HUD</button>
+    <button class="floating-pill" id="btnHudExpand" style="display:none;">⚡</button>
 
     <main class="mode-stage">
       <!-- Mode 1: Remote Screen -->
@@ -44,10 +45,17 @@
           <div class="touch-ripple" id="touchRipple"></div>
         </div>
         <div class="screen-toolbar" id="screenToolbar">
+          <button class="t-btn" id="btnZoomCycle">🔍 1x</button>
+          <button class="t-btn" id="btnFollowCursor">🎯 Theo chuột</button>
+          <button class="t-btn" id="btnFocusWindow">🪟 1 Cửa sổ</button>
+          <button class="t-btn" id="btnOnScreenTrackpad">🖱️ Rê chuột</button>
+          <button class="t-btn" id="btnToggleAudio">🔊 Loa PC</button>
+          <button class="t-btn" id="btnVoiceCmd">🎙️ Nói</button>
+          <button class="t-btn" id="btnQuickOcr">🧠 Quét chữ</button>
           <button class="t-btn" id="btnToggleKeyboard">⌨️ Phím</button>
-          <button class="t-btn" id="btnDragMode">✋ Kéo thả: Tắt</button>
-          <button class="t-btn" id="btnRightClickQuick">🖱️ Chuột phải</button>
-          <button class="t-btn" id="btnSwitchMonitor">🖥️ Đổi màn hình</button>
+          <button class="t-btn" id="btnDragMode">✋ Kéo: Tắt</button>
+          <button class="t-btn" id="btnRightClickQuick">Chuột phải</button>
+          <button class="t-btn" id="btnSwitchMonitor">🖥️ Đổi MH</button>
           <button class="t-btn" id="btnMobileFullscreen">⛶ Full</button>
         </div>
         <div class="kbd-drawer" id="kbdDrawer" style="display:none;">
@@ -89,25 +97,87 @@
         </div>
       </section>
 
-      <!-- Mode 3: Stream Deck -->
+      <!-- Mode 3: Smart Stream Deck -->
       <section class="mode-view" id="view-deck">
         <div class="scroll-pad">
-          <h3 class="sec-title">Neon Stream Deck</h3>
-          <div class="deck-grid">
-            <button class="deck-btn cyan" data-macro="play_pause">⏯<span>Play / Pause</span></button>
-            <button class="deck-btn" data-macro="prev">⏮<span>Bài trước</span></button>
-            <button class="deck-btn" data-macro="next">⏭<span>Bài sau</span></button>
-            <button class="deck-btn" data-macro="vol_up">🔊<span>Tăng âm</span></button>
-            <button class="deck-btn" data-macro="vol_down">🔉<span>Giảm âm</span></button>
-            <button class="deck-btn" data-macro="vol_mute">🔇<span>Tắt tiếng</span></button>
-            <button class="deck-btn violet" data-macro="screenshot">📸<span>Chụp PC</span></button>
-            <button class="deck-btn" data-macro="show_desktop">🖥️<span>Desktop</span></button>
-            <button class="deck-btn" data-macro="task_view">🪟<span>Task View</span></button>
-            <button class="deck-btn" data-macro="alt_tab">⇄<span>Alt + Tab</span></button>
-            <button class="deck-btn" data-macro="copy">📄<span>Ctrl + C</span></button>
-            <button class="deck-btn" data-macro="paste">📋<span>Ctrl + V</span></button>
-            <button class="deck-btn" data-macro="undo">↩<span>Ctrl + Z</span></button>
-            <button class="deck-btn danger" data-macro="lock">🔒<span>Khóa PC</span></button>
+          <div class="deck-head-row">
+            <h3 class="sec-title" style="margin:0;">Smart Stream Deck</h3>
+            <span class="pill" id="mActiveAppPill">App: Default</span>
+          </div>
+          <div class="deck-profile-pills" id="mDeckPills">
+            <button class="t-btn active" data-mprof="AUTO">🤖 Auto</button>
+            <button class="t-btn" data-mprof="Default">🏠 Default</button>
+            <button class="t-btn" data-mprof="Browser">🌐 Browser</button>
+            <button class="t-btn" data-mprof="Dev">💻 Dev</button>
+            <button class="t-btn" data-mprof="Media">🎵 Media</button>
+            <button class="t-btn" data-mprof="Office">📝 Office</button>
+          </div>
+          <div class="deck-grid" id="mDeckGrid"></div>
+          <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+            <div class="deck-head-row">
+              <h3 class="sec-title" style="margin:0;">🛏️ Hẹn giờ ngủ &amp; Nguồn PC</h3>
+              <span class="pill" id="mPowerTimerPill" style="display:none;">--:--</span>
+            </div>
+            <div class="cast-actions">
+              <button class="m-btn m-btn-glass" data-mpwr="monitor_off" data-mmins="0">🌙 Tắt MH PC</button>
+              <button class="m-btn m-btn-glass" data-mpwr="sleep" data-mmins="30">💤 Sleep 30p</button>
+              <button class="m-btn m-btn-glass" data-mpwr="sleep" data-mmins="60">⏰ Sleep 60p</button>
+              <button class="m-btn m-btn-danger" id="btnMobileCancelPwr" style="display:none;">✕ Hủy hẹn giờ</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mode 3b: Drawing Tablet / Laser Pointer -->
+      <section class="mode-view" id="view-tablet">
+        <div class="tp-header">
+          <span id="tabletTitle">Bảng vẽ &amp; Ký tên lên Laptop</span>
+          <div style="display:flex; gap:6px;">
+            <button class="t-btn" id="btnTabletLaserToggle">🔴 Đèn Laser: Tắt</button>
+            <button class="t-btn" id="btnTabletZone">📐 Vùng: Giữa MH</button>
+          </div>
+        </div>
+        <div class="tablet-wrap">
+          <canvas id="tabletCanvas"></canvas>
+        </div>
+        <div class="screen-toolbar">
+          <button class="t-btn" data-combo="CTRL+Z">↩ Hoàn tác</button>
+          <button class="t-btn" data-combo="CTRL+Y">↪ Làm lại</button>
+          <button class="t-btn" id="btnTabletClear">🧹 Xóa bảng</button>
+          <button class="t-btn" id="btnTabletClick">🖱️ Chấm điểm</button>
+          <button class="t-btn" id="btnKeepAwakeMob">☀ Giữ PC sáng</button>
+        </div>
+      </section>
+
+      <!-- Mode 3c: Wireless Gamepad & Gyro -->
+      <section class="mode-view" id="view-gamepad">
+        <div class="gp-top">
+          <div class="row-gap" style="display:flex; gap:6px; overflow-x:auto;">
+            <button class="t-btn active" data-gpmode="wasd">🔫 FPS / WASD</button>
+            <button class="t-btn" data-gpmode="race">🏎️ Đua xe</button>
+            <button class="t-btn" data-gpmode="arrows">🎮 Retro</button>
+          </div>
+          <button class="t-btn" id="btnGpGyro">📐 Gyro: Tắt</button>
+        </div>
+        <div class="gp-shoulders">
+          <button class="k-btn" data-gpkey="Q">LB (Q)</button>
+          <button class="k-btn" data-gpmouse="right">LT (Ngắm)</button>
+          <button class="k-btn" data-gpkey="SHIFT">Chạy (Shift)</button>
+          <button class="k-btn" data-gpkey="E">RB (E)</button>
+          <button class="k-btn" data-gpmouse="left">RT (Bắn)</button>
+        </div>
+        <div class="gp-body">
+          <div class="gp-stick-zone" id="gpStickBase">
+            <div class="gp-stick-knob" id="gpStickKnob"></div>
+          </div>
+          <div class="gp-right-zone">
+            <div class="gp-aim-pad" id="gpAimPad">Vuốt xoay camera</div>
+            <div class="gp-abxy">
+              <button class="gp-btn y" data-gpkey="F">Y<span>F</span></button>
+              <button class="gp-btn x" data-gpkey="R">X<span>R</span></button>
+              <button class="gp-btn b" data-gpkey="CTRL">B<span>Ctrl</span></button>
+              <button class="gp-btn a" data-gpkey="SPACE">A<span>Space</span></button>
+            </div>
           </div>
         </div>
       </section>
@@ -142,6 +212,10 @@
             <input type="file" id="mobileUploadInput" multiple hidden />
             <div>📎 Chạm để chọn Ảnh / Video / Tài liệu gửi thẳng sang PC</div>
           </label>
+          <label class="upload-card" style="margin-top:10px; border-color:rgba(139,92,246,0.5); background:rgba(139,92,246,0.08); color:#c4b5fd;">
+            <input type="file" id="mobilePhotoOcrInput" accept="image/*" capture="environment" hidden />
+            <div>📸 Chụp ảnh tài liệu → Gửi PC &amp; Tự OCR rút chữ</div>
+          </label>
           <div id="uploadStatus" class="upload-status"></div>
 
           <h3 class="sec-title" style="margin-top:18px;">📥 File từ Laptop chia sẻ</h3>
@@ -156,6 +230,7 @@
           <textarea id="mobileClipText" class="m-textarea" placeholder="Nội dung clipboard..."></textarea>
           <div class="cast-actions">
             <button class="m-btn m-btn-primary" id="btnMobilePushClip">🚀 Gửi lên PC</button>
+            <button class="m-btn m-btn-glass" id="btnMobileOpenUrlOnPc">🌐 Mở Link trên PC</button>
             <button class="m-btn m-btn-glass" id="btnMobileCopyClip">📋 Copy về ĐT</button>
           </div>
         </div>
@@ -166,6 +241,8 @@
       <button class="dock-btn active" data-mode="screen">🖥️<span>Màn hình</span></button>
       <button class="dock-btn" data-mode="trackpad">🖱️<span>Trackpad</span></button>
       <button class="dock-btn" data-mode="deck">🎛️<span>Deck</span></button>
+      <button class="dock-btn" data-mode="gamepad">🎮<span>Game</span></button>
+      <button class="dock-btn" data-mode="tablet">🎨<span>Vẽ/Ký</span></button>
       <button class="dock-btn" data-mode="cast">📡<span>Chiếu ĐT</span></button>
       <button class="dock-btn" data-mode="files">📂<span>Files</span></button>
       <button class="dock-btn" data-mode="clip">📋<span>Clip</span></button>

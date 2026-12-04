@@ -80,16 +80,53 @@ namespace NexLink.Core
         [DllImport("gdi32.dll")]
         private static extern bool DeleteObject(IntPtr hObject);
 
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
         private readonly ImageCodecInfo _jpegCodec;
         private int _monitorIndex = 0;
         private int _quality = 62;
         private int _maxWidth = 1280;
         private int _targetFps = 24;
         private bool _paused = false;
+        private bool _focusActiveWindow = false;
+        private ulong _lastFrameHash = 0;
+        private long _skippedFrames = 0;
+        private long _tileFrames = 0;
+        private ulong[] _prevTileHashes = new ulong[16];
+        private int _prevDstW = 0;
+        private int _prevDstH = 0;
 
         public ScreenStreamer()
         {
             _jpegCodec = FindJpegCodec();
+        }
+
+        public long SkippedFrames { get { return _skippedFrames; } }
+        public long TileFrames { get { return _tileFrames; } }
+        public void InvalidateLastFrame()
+        {
+            _lastFrameHash = 0;
+            _prevDstW = 0;
+            _prevDstH = 0;
         }
 
         public int MonitorIndex
@@ -120,6 +157,19 @@ namespace NexLink.Core
         {
             get { return _paused; }
             set { _paused = value; }
+        }
+
+        public bool FocusActiveWindow
+        {
+            get { return _focusActiveWindow; }
+            set
+            {
+                if (_focusActiveWindow != value)
+                {
+                    _focusActiveWindow = value;
+                    InvalidateLastFrame();
+                }
+            }
         }
 
         public List<MonitorInfoItem> GetMonitors()
@@ -176,9 +226,83 @@ namespace NexLink.Core
             return screens[idx].Bounds;
         }
 
+        public Rectangle GetActiveCaptureBounds()
+        {
+            Rectangle mon = GetActiveMonitorBounds();
+            if (!_focusActiveWindow) return mon;
+
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero && !IsIconic(fg))
+                {
+                    RECT r;
+                    int hr = DwmGetWindowAttribute(fg, 9, out r, Marshal.SizeOf(typeof(RECT)));
+                    if (hr != 0)
+                    {
+                        if (!GetWindowRect(fg, out r)) return mon;
+                    }
+                    int w = r.Right - r.Left;
+                    int h = r.Bottom - r.Top;
+                    if (w >= 200 && h >= 150)
+                    {
+                        Rectangle winRect = new Rectangle(r.Left, r.Top, w, h);
+                        Rectangle clipped = Rectangle.Intersect(mon, winRect);
+                        if (clipped.Width >= 200 && clipped.Height >= 150)
+                        {
+                            return clipped;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return mon;
+        }
+
+        public bool TryGetNormalizedCursor(out double nx, out double ny)
+        {
+            nx = 0.5;
+            ny = 0.5;
+            CURSORINFO pci = new CURSORINFO();
+            pci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+            if (!GetCursorInfo(ref pci)) return false;
+
+            Rectangle b = GetActiveCaptureBounds();
+            nx = Math.Max(0.0, Math.Min(1.0, (double)(pci.ptScreenPos.x - b.Left) / Math.Max(1, b.Width - 1)));
+            ny = Math.Max(0.0, Math.Min(1.0, (double)(pci.ptScreenPos.y - b.Top) / Math.Max(1, b.Height - 1)));
+            return true;
+        }
+
         public byte[] CaptureJpegFrame(out int outWidth, out int outHeight)
         {
-            Rectangle bounds = GetActiveMonitorBounds();
+            return CaptureJpegFrameInternal(true, out outWidth, out outHeight);
+        }
+
+        public byte[] CaptureJpegFrameIfChanged(bool forceKeyframe, out int outWidth, out int outHeight)
+        {
+            bool isTile;
+            int tx, ty, tw, th;
+            return CaptureSmartInternal(forceKeyframe, out outWidth, out outHeight, out isTile, out tx, out ty, out tw, out th);
+        }
+
+        public byte[] CaptureSmartFrame(bool forceKeyframe, out int fullW, out int fullH, out bool isTilePatch, out int tx, out int ty, out int tw, out int th)
+        {
+            return CaptureSmartInternal(forceKeyframe, out fullW, out fullH, out isTilePatch, out tx, out ty, out tw, out th);
+        }
+
+        private byte[] CaptureJpegFrameInternal(bool forceEncode, out int outWidth, out int outHeight)
+        {
+            bool isTile;
+            int tx, ty, tw, th;
+            return CaptureSmartInternal(forceEncode, out outWidth, out outHeight, out isTile, out tx, out ty, out tw, out th);
+        }
+
+        private byte[] CaptureSmartInternal(bool forceFull, out int outWidth, out int outHeight, out bool isTilePatch, out int tx, out int ty, out int tw, out int th)
+        {
+            isTilePatch = false;
+            tx = ty = tw = th = 0;
+
+            Rectangle bounds = GetActiveCaptureBounds();
             int srcW = Math.Max(1, bounds.Width);
             int srcH = Math.Max(1, bounds.Height);
 
@@ -208,27 +332,122 @@ namespace NexLink.Core
                     dstW = _maxWidth;
                     dstH = Math.Max(1, (int)Math.Round(srcH * ((double)_maxWidth / srcW)));
                 }
-
                 outWidth = dstW;
                 outHeight = dstH;
 
-                if (dstW == srcW && dstH == srcH)
+                Bitmap targetBmp = rawBmp;
+                Bitmap scaledBmp = null;
+                try
                 {
-                    return EncodeJpeg(rawBmp, _quality);
-                }
-
-                using (Bitmap scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
-                {
-                    using (Graphics sg = Graphics.FromImage(scaled))
+                    if (dstW != srcW || dstH != srcH)
                     {
-                        sg.InterpolationMode = InterpolationMode.Bilinear;
-                        sg.CompositingQuality = CompositingQuality.HighSpeed;
-                        sg.PixelOffsetMode = PixelOffsetMode.HighSpeed;
-                        sg.DrawImage(rawBmp, 0, 0, dstW, dstH);
+                        scaledBmp = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb);
+                        using (Graphics sg = Graphics.FromImage(scaledBmp))
+                        {
+                            sg.InterpolationMode = InterpolationMode.Bilinear;
+                            sg.CompositingQuality = CompositingQuality.HighSpeed;
+                            sg.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                            sg.DrawImage(rawBmp, 0, 0, dstW, dstH);
+                        }
+                        targetBmp = scaledBmp;
                     }
-                    return EncodeJpeg(scaled, _quality);
+
+                    ulong[] curHashes = ComputeGridHashes(targetBmp, 4, 4);
+                    bool canDiff = !forceFull && _prevDstW == dstW && _prevDstH == dstH;
+                    if (canDiff)
+                    {
+                        int minC = 4, maxC = -1, minR = 4, maxR = -1;
+                        int changedCells = 0;
+                        for (int r = 0; r < 4; r++)
+                        {
+                            for (int c = 0; c < 4; c++)
+                            {
+                                int idx = r * 4 + c;
+                                if (curHashes[idx] != _prevTileHashes[idx])
+                                {
+                                    changedCells++;
+                                    if (c < minC) minC = c;
+                                    if (c > maxC) maxC = c;
+                                    if (r < minR) minR = r;
+                                    if (r > maxR) maxR = r;
+                                }
+                            }
+                        }
+
+                        if (changedCells == 0)
+                        {
+                            _skippedFrames++;
+                            return null;
+                        }
+
+                        int boxCells = (maxC - minC + 1) * (maxR - minR + 1);
+                        if (boxCells <= 8 && dstW >= 64 && dstH >= 64)
+                        {
+                            _prevTileHashes = curHashes;
+                            tx = (minC * dstW) / 4;
+                            ty = (minR * dstH) / 4;
+                            int x2 = ((maxC + 1) * dstW) / 4;
+                            int y2 = ((maxR + 1) * dstH) / 4;
+                            tw = Math.Max(16, Math.Min(dstW - tx, x2 - tx));
+                            th = Math.Max(16, Math.Min(dstH - ty, y2 - ty));
+                            isTilePatch = true;
+                            _tileFrames++;
+                            using (Bitmap patch = targetBmp.Clone(new Rectangle(tx, ty, tw, th), PixelFormat.Format24bppRgb))
+                            {
+                                return EncodeJpeg(patch, _quality);
+                            }
+                        }
+                    }
+
+                    _prevTileHashes = curHashes;
+                    _prevDstW = dstW;
+                    _prevDstH = dstH;
+                    _lastFrameHash = curHashes[0];
+                    return EncodeJpeg(targetBmp, _quality);
+                }
+                finally
+                {
+                    if (scaledBmp != null) scaledBmp.Dispose();
                 }
             }
+        }
+
+        private static ulong[] ComputeGridHashes(Bitmap bmp, int cols, int rows)
+        {
+            ulong[] hashes = new ulong[cols * rows];
+            for (int i = 0; i < hashes.Length; i++) hashes[i] = 14695981039346656037UL;
+
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = Math.Abs(data.Stride);
+                int rowStep = Math.Max(1, bmp.Height / 64);
+                byte[] row = new byte[stride];
+                for (int y = 0; y < bmp.Height; y += rowStep)
+                {
+                    int gr = Math.Min(rows - 1, (y * rows) / Math.Max(1, bmp.Height));
+                    IntPtr ptr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                    Marshal.Copy(ptr, row, 0, stride);
+                    for (int x = 0; x < bmp.Width; x += 12)
+                    {
+                        int gc = Math.Min(cols - 1, (x * cols) / Math.Max(1, bmp.Width));
+                        int bOff = x * 3;
+                        if (bOff + 2 < stride)
+                        {
+                            ulong h = hashes[gr * cols + gc];
+                            h ^= row[bOff]; h *= 1099511628211UL;
+                            h ^= row[bOff + 1]; h *= 1099511628211UL;
+                            h ^= row[bOff + 2]; h *= 1099511628211UL;
+                            hashes[gr * cols + gc] = h;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+            return hashes;
         }
 
         private void DrawCursorOnDc(IntPtr hdc, int offsetX, int offsetY)

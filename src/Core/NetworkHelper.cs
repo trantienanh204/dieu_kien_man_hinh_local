@@ -44,7 +44,8 @@ namespace NexLink.Core
                         if (ipStr.StartsWith("169.254.") || ipStr == "127.0.0.1") continue;
 
                         string kind = "LAN";
-                        if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) kind = "Wi-Fi";
+                        if (desc.Contains("tailscale") || name.IndexOf("tailscale", StringComparison.OrdinalIgnoreCase) >= 0 || ipStr.StartsWith("100.")) kind = "Tailscale";
+                        else if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) kind = "Wi-Fi";
                         else if (desc.Contains("vmware") || desc.Contains("vbox") || desc.Contains("hyper-v") || desc.Contains("wsl")) kind = "Virtual";
 
                         result.Add(new NetAddressOption
@@ -76,6 +77,7 @@ namespace NexLink.Core
         {
             int score = 0;
             if (opt.Kind == "Wi-Fi") score += 100;
+            else if (opt.Kind == "Tailscale") score += 85;
             else if (opt.Kind == "LAN") score += 70;
             else if (opt.Kind == "Virtual") score += 10;
 

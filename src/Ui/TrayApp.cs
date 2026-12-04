@@ -23,6 +23,14 @@ namespace NexLink.Ui
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Open NexLink Studio", null, delegate { OpenDashboard(_dashboardUrl); });
             menu.Items.Add("Copy Phone Pairing URL", null, delegate { CopyLanUrl(); });
+            menu.Items.Add("Pin Shortcut to Desktop", null, delegate
+            {
+                string scPath, err;
+                if (ShortcutHelper.CreateDesktopShortcut(out scPath, out err))
+                {
+                    _trayIcon.ShowBalloonTip(2000, "Desktop Shortcut Created", scPath, ToolTipIcon.Info);
+                }
+            });
             menu.Items.Add("Open Received Files", null, delegate
             {
                 try { Process.Start("explorer.exe", _host.Files.ReceivedDir); } catch { }
@@ -36,7 +44,8 @@ namespace NexLink.Ui
             });
 
             _trayIcon = new NotifyIcon();
-            _trayIcon.Icon = CreateBrandIcon();
+            try { _trayIcon.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (_trayIcon.Icon == null) _trayIcon.Icon = CreateBrandIcon();
             _trayIcon.Text = "NexLink Studio - Phone <-> Laptop Hub";
             _trayIcon.ContextMenuStrip = menu;
             _trayIcon.Visible = true;

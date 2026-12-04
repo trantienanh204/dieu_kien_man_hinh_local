@@ -17,6 +17,7 @@
     metricBw: document.getElementById("metricBw"),
     metricClients: document.getElementById("metricClients"),
     btnToggleHttps: document.getElementById("btnToggleHttps"),
+    btnPinDesktop: document.getElementById("btnPinDesktop"),
     btnPauseStream: document.getElementById("btnPauseStream"),
     pinBadge: document.getElementById("pinBadge"),
     qrContainer: document.getElementById("qrContainer"),
@@ -37,6 +38,7 @@
     phoneMirrorLabel: document.getElementById("phoneMirrorLabel"),
     btnMirrorFlip: document.getElementById("btnMirrorFlip"),
     btnMirrorRotate: document.getElementById("btnMirrorRotate"),
+    btnCopyObsStream: document.getElementById("btnCopyObsStream"),
     btnMirrorSnapshot: document.getElementById("btnMirrorSnapshot"),
     btnMirrorFullscreen: document.getElementById("btnMirrorFullscreen"),
     mirrorViewport: document.getElementById("mirrorViewport"),
@@ -60,6 +62,8 @@
     stageAdbDeviceSelect: document.getElementById("stageAdbDeviceSelect"),
     btnStageLaunchScrcpy: document.getElementById("btnStageLaunchScrcpy"),
     btnStageWebStream: document.getElementById("btnStageWebStream"),
+    btnStageDisconnectAdb: document.getElementById("btnStageDisconnectAdb"),
+    btnToggleWirelessPanel: document.getElementById("btnToggleWirelessPanel"),
     btnStageInstallAdb: document.getElementById("btnStageInstallAdb"),
     btnTabInstallAdb: document.getElementById("btnTabInstallAdb"),
     adbInstallProgressText: document.getElementById("adbInstallProgressText"),
@@ -78,10 +82,50 @@
     stageConnectHost: document.getElementById("stageConnectHost"),
     btnStageConnect: document.getElementById("btnStageConnect"),
     btnStageRefreshAdb: document.getElementById("btnStageRefreshAdb"),
+    adbFeedbackBanner: document.getElementById("adbFeedbackBanner"),
+    batteryMetricPill: document.getElementById("batteryMetricPill"),
+    metricBattery: document.getElementById("metricBattery"),
+    activeWindowBadge: document.getElementById("activeWindowBadge"),
+    deckPreviewGrid: document.getElementById("deckPreviewGrid"),
+    btnDeckReset: document.getElementById("btnDeckReset"),
+    deckNewIcon: document.getElementById("deckNewIcon"),
+    deckNewLabel: document.getElementById("deckNewLabel"),
+    deckNewType: document.getElementById("deckNewType"),
+    deckNewValue: document.getElementById("deckNewValue"),
+    deckNewAccent: document.getElementById("deckNewAccent"),
+    btnDeckAdd: document.getElementById("btnDeckAdd"),
+    notifBatteryBadge: document.getElementById("notifBatteryBadge"),
+    notifsList: document.getElementById("notifsList"),
+    btnNotifOpenPhone: document.getElementById("btnNotifOpenPhone"),
+    chkKeepAwake: document.getElementById("chkKeepAwake"),
+    chkProximityLock: document.getElementById("chkProximityLock"),
+    btnEdgeSwitch: document.getElementById("btnEdgeSwitch"),
+    edgeSideSelect: document.getElementById("edgeSideSelect"),
+    edgeVirtualCursor: document.getElementById("edgeVirtualCursor"),
+    btnOcrLaptop: document.getElementById("btnOcrLaptop"),
+    btnOcrPhone: document.getElementById("btnOcrPhone"),
+    ocrResultText: document.getElementById("ocrResultText"),
+    btnOcrCopy: document.getElementById("btnOcrCopy"),
+    aiModelSelect: document.getElementById("aiModelSelect"),
+    btnAiRefresh: document.getElementById("btnAiRefresh"),
+    aiPromptInput: document.getElementById("aiPromptInput"),
+    btnAiAsk: document.getElementById("btnAiAsk"),
+    aiAnswerText: document.getElementById("aiAnswerText"),
+    tunnelStatusLabel: document.getElementById("tunnelStatusLabel"),
+    btnTunnelToggle: document.getElementById("btnTunnelToggle"),
+    btnPanicReset: document.getElementById("btnPanicReset"),
+    powerTimerPill: document.getElementById("powerTimerPill"),
+    metricPowerTimer: document.getElementById("metricPowerTimer"),
+    btnCancelPowerTimer: document.getElementById("btnCancelPowerTimer"),
+    auditLogList: document.getElementById("auditLogList"),
     toastContainer: document.getElementById("toastContainer")
   };
 
   var adbStatusCache = null;
+  var forceShowWireless = false;
+  var deckButtons = [];
+  var selectedDeckProfile = "Default";
+  var qrMode = "control"; // control | view | tunnel
 
   function toast(msg) {
     var d = document.createElement("div");
@@ -119,6 +163,10 @@
         if (msg.type === "welcome") {
           applyStatus(msg.status);
           if (typeof msg.clipboard === "string") updateClipboardView(msg.clipboard, false);
+          if (msg.deckButtons) { deckButtons = msg.deckButtons; renderDeckStudio(); }
+          if (msg.activeWindow) updateActiveWindow(msg.activeWindow);
+          if (msg.androidBattery || msg.androidNotifications) renderAndroidSync(msg.androidBattery, msg.androidNotifications, []);
+          if (msg.audit) renderAuditLog(msg.audit);
         } else if (msg.type === "status") {
           applyStatus(msg.status);
         } else if (msg.type === "telemetry") {
@@ -129,15 +177,32 @@
         } else if (msg.type === "files_updated") {
           refreshFiles();
           if (msg.saved) toast("Đã nhận file: " + msg.saved);
+        } else if (msg.type === "deck_updated") {
+          deckButtons = msg.buttons || [];
+          renderDeckStudio();
+        } else if (msg.type === "active_app") {
+          updateActiveWindow(msg.window);
+        } else if (msg.type === "android_sync") {
+          renderAndroidSync(msg.battery, msg.notifications, msg.fresh);
+        } else if (msg.type === "tunnel_status") {
+          if (statusData) statusData.tunnel = msg;
+          renderTunnelStatus(msg);
+          updateQrAndUrl();
+        } else if (msg.type === "power_timer") {
+          renderPowerTimer(msg);
+        } else if (msg.type === "audit_updated") {
+          renderAuditLog(msg.entries || []);
+        } else if (msg.type === "edge_state") {
+          renderEdgeState(msg);
+        } else if (msg.type === "proximity_warning") {
+          toast("🔐 Không thấy điện thoại — PC sẽ tự khóa sau " + (msg.seconds || 15) + " giây!");
         } else if (msg.type === "adb_install") {
           els.adbInstallProgressText.textContent = msg.message || "";
           if (msg.status) renderAdbStatus(msg.status);
           if (!msg.installing && msg.progress === 100) toast("Đã cài xong ADB + scrcpy!");
         } else if (msg.type === "phone_mirror_meta") {
           if (!msg.active) {
-            els.mirrorEmptyOverlay.style.display = "flex";
-            els.phoneMirrorDot.classList.add("off");
-            els.phoneMirrorLabel.textContent = "Luồng điện thoại đã dừng";
+            clearPhoneMirrorCanvas("Luồng điện thoại đã dừng");
           } else {
             els.mirrorEmptyOverlay.style.display = "none";
             els.phoneMirrorDot.classList.remove("off");
@@ -152,6 +217,17 @@
         renderPhoneMirrorFrame(buf.subarray(9));
       }
     };
+  }
+
+  function clearPhoneMirrorCanvas(labelText) {
+    var c = els.phoneMirrorCanvas;
+    if (c && c.width > 0 && c.height > 0) {
+      c.getContext("2d").clearRect(0, 0, c.width, c.height);
+    }
+    lastMirrorBlob = null;
+    els.mirrorEmptyOverlay.style.display = "flex";
+    els.phoneMirrorDot.classList.add("off");
+    els.phoneMirrorLabel.textContent = labelText || "Đang chờ luồng hình từ điện thoại...";
   }
 
   function renderPhoneMirrorFrame(jpegBytes) {
@@ -180,6 +256,15 @@
     els.machineInfo.textContent = s.machineName + " • HTTP :" + s.httpPort + (s.httpsRunning ? " • HTTPS :" + s.httpsPort : "");
     els.pinBadge.textContent = s.pinRequired ? ("PIN: " + (s.pin || "----")) : "PIN: TẮT";
     els.chkPinRequired.checked = !!s.pinRequired;
+    els.chkKeepAwake.checked = !!s.keepAwake;
+    els.chkProximityLock.checked = !!s.proximityLock;
+    if (s.edgeSwitch) {
+      els.btnEdgeSwitch.textContent = s.edgeSwitch.enabled ? "🖱️ Xuyên mép: BẬT" : "🖱️ Xuyên mép: Tắt";
+      els.btnEdgeSwitch.classList.toggle("btn-accent", !!s.edgeSwitch.enabled);
+      els.edgeSideSelect.value = s.edgeSwitch.edge || "right";
+    }
+    if (s.tunnel) renderTunnelStatus(s.tunnel);
+    if (s.powerTimer) renderPowerTimer(s.powerTimer);
 
     if (s.httpsRunning) {
       els.btnToggleHttps.textContent = "🔒 HTTPS Đang Bật (:" + s.httpsPort + ")";
@@ -238,7 +323,15 @@
         var row = document.createElement("div");
         row.className = "client-item";
         row.innerHTML = "<div><strong>📱 " + escapeHtml(c.deviceName) + "</strong><div class='file-sub'>" + escapeHtml(c.remoteIp) + "</div></div>" +
-          "<span class='mono'>" + (c.framesSent || 0) + " frames</span>";
+          "<div class='row-gap'><span class='mono'>" + (c.framesSent || 0) + "f</span>" +
+          "<button class='btn btn-sm btn-ghost' data-kick='" + escapeHtml(c.id) + "' title='Ngắt kết nối thiết bị này'>✕</button></div>";
+        row.querySelector("[data-kick]").onclick = function () {
+          fetch("/api/clients/disconnect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: c.id })
+          }).then(function () { toast("Đã ngắt kết nối " + c.deviceName); });
+        };
         els.clientsList.appendChild(row);
       });
     }
@@ -246,14 +339,34 @@
 
   function updateQrAndUrl() {
     if (!statusData) return;
-    var ip = els.ipSelect.value || "127.0.0.1";
-    var useHttps = statusData.httpsRunning;
-    var scheme = useHttps ? "https" : "http";
-    var port = useHttps ? statusData.httpsPort : statusData.httpPort;
-    var pinPart = statusData.pinRequired && statusData.pin ? ("?pin=" + encodeURIComponent(statusData.pin)) : "";
-    var url = scheme + "://" + ip + ":" + port + "/mobile" + pinPart;
+    var url = "";
+    if (qrMode === "tunnel") {
+      var pub = statusData.tunnel && statusData.tunnel.publicUrl;
+      if (pub) {
+        url = pub + "/mobile" + (statusData.pin ? ("?pin=" + encodeURIComponent(statusData.pin)) : "");
+        els.pinBadge.textContent = "PIN Từ xa: " + (statusData.pin || "----");
+      } else {
+        els.mobileUrlInput.value = "Hãy bấm 'Bật Tunnel 4G' ở dưới để lấy link từ xa";
+        els.qrContainer.innerHTML = "<div class='empty-hint' style='padding:20px; color:#070B14;'>Chưa bật Cloudflare Tunnel</div>";
+        return;
+      }
+    } else if (qrMode === "view") {
+      var ipV = els.ipSelect.value || "127.0.0.1";
+      var schemeV = statusData.httpsRunning ? "https" : "http";
+      var portV = statusData.httpsRunning ? statusData.httpsPort : statusData.httpPort;
+      url = schemeV + "://" + ipV + ":" + portV + "/mobile?mode=view&pin=" + encodeURIComponent(statusData.viewerPin || "");
+      els.pinBadge.textContent = "PIN Xem: " + (statusData.viewerPin || "----");
+    } else {
+      var ip = els.ipSelect.value || "127.0.0.1";
+      var useHttps = statusData.httpsRunning;
+      var scheme = useHttps ? "https" : "http";
+      var port = useHttps ? statusData.httpsPort : statusData.httpPort;
+      var pinPart = statusData.pinRequired && statusData.pin ? ("?pin=" + encodeURIComponent(statusData.pin)) : "";
+      url = scheme + "://" + ip + ":" + port + "/mobile" + pinPart;
+      els.pinBadge.textContent = statusData.pinRequired ? ("PIN: " + (statusData.pin || "----")) : "PIN: TẮT";
+    }
     els.mobileUrlInput.value = url;
-    els.qrContainer.innerHTML = window.NexQR.renderSvg(url, 196);
+    els.qrContainer.innerHTML = window.NexQR.renderSvg(url, 180);
   }
 
   function postSettings(patch) {
@@ -353,8 +466,10 @@
     var prevSerial = els.stageAdbDeviceSelect.value;
     els.stageAdbDeviceSelect.innerHTML = "";
 
-    // Show wireless pairing/connect helper card when ADB is installed & no device connected yet
-    els.wirelessAdbCard.style.display = (st.AdbAvailable && devs.length === 0) ? "flex" : "none";
+    // Show wireless pairing/connect helper card when ADB is installed & (no device connected or user toggled it)
+    els.wirelessAdbCard.style.display = (st.AdbAvailable && (devs.length === 0 || forceShowWireless)) ? "flex" : "none";
+    els.btnToggleWirelessPanel.style.display = (st.AdbAvailable && devs.length > 0) ? "inline-block" : "none";
+    els.btnToggleWirelessPanel.textContent = forceShowWireless ? "▴ Ẩn thêm máy" : "➕ Máy khác";
     if (st.UsbDiagnostic) {
       els.usbDiagWarn.style.display = "block";
       els.usbDiagWarn.textContent = "⚠️ " + st.UsbDiagnostic;
@@ -367,13 +482,14 @@
     mdns.forEach(function (svc) {
       var chip = document.createElement("button");
       chip.className = "mdns-chip";
-      chip.textContent = (svc.IsPairing ? "🔗 Tìm thấy Pair: " : "⚡ Tìm thấy Connect: ") + svc.HostPort;
+      chip.textContent = (svc.IsPairing ? "🔗 Pair: " : "⚡ Kết nối ngay: ") + svc.HostPort;
       chip.onclick = function () {
         if (svc.IsPairing) {
           els.stagePairHost.value = svc.HostPort;
           els.stagePairCode.focus();
         } else {
           els.stageConnectHost.value = svc.HostPort;
+          connectWirelessAndShow(svc.HostPort);
         }
       };
       els.mdnsDetectedList.appendChild(chip);
@@ -386,6 +502,7 @@
       els.stageAdbDeviceSelect.appendChild(emptyOpt);
       els.btnStageLaunchScrcpy.style.display = "none";
       els.btnStageWebStream.style.display = "none";
+      els.btnStageDisconnectAdb.style.display = "none";
       els.adbDevicesList.innerHTML = '<div class="empty-hint">Chưa có thiết bị Android nào đang bật USB Debugging.</div>';
       return;
     }
@@ -400,6 +517,7 @@
 
     els.btnStageLaunchScrcpy.style.display = st.ScrcpyAvailable ? "inline-block" : "none";
     els.btnStageWebStream.style.display = st.AdbAvailable ? "inline-block" : "none";
+    els.btnStageDisconnectAdb.style.display = "inline-block";
     els.btnStageWebStream.textContent = st.WebStreamRunning ? "⏹ Dừng chiếu Web" : "📺 Chiếu & Chạm tại đây";
 
     els.adbDevicesList.innerHTML = "";
@@ -462,6 +580,13 @@
     var paused = statusData && statusData.stream ? !statusData.stream.paused : true;
     postSettings({ paused: paused });
   };
+  els.btnPinDesktop.onclick = function () {
+    fetch("/api/shortcut/desktop", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        toast(res.ok ? "Đã tạo Shortcut ngoài Desktop!" : ("Lỗi: " + (res.error || "Không tạo được")));
+      });
+  };
   els.btnToggleHttps.onclick = function () {
     toast("Đang khởi tạo chứng chỉ SSL nội bộ...");
     fetch("/api/https/enable", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
@@ -501,6 +626,12 @@
   }
   els.btnMirrorFlip.onclick = function () { mirrorFlip = !mirrorFlip; updateMirrorTransform(); };
   els.btnMirrorRotate.onclick = function () { mirrorRot = (mirrorRot + 90) % 360; updateMirrorTransform(); };
+  els.btnCopyObsStream.onclick = function () {
+    var port = (statusData && statusData.httpPort) ? statusData.httpPort : (location.port || 9876);
+    var url = "http://127.0.0.1:" + port + "/stream/phone.mjpeg";
+    if (navigator.clipboard) navigator.clipboard.writeText(url);
+    toast("Đã copy link MJPEG cho OBS Studio: " + url);
+  };
   els.btnMirrorFullscreen.onclick = function () {
     if (els.mirrorViewport.requestFullscreen) els.mirrorViewport.requestFullscreen();
   };
@@ -534,37 +665,102 @@
     toast("Đã copy!");
   };
 
+  function showAdbFeedback(ok, text) {
+    els.adbFeedbackBanner.style.display = text ? "block" : "none";
+    els.adbFeedbackBanner.className = "adb-feedback " + (ok ? "ok" : "err");
+    els.adbFeedbackBanner.textContent = text || "";
+  }
+
+  function connectWirelessAndShow(hostVal) {
+    if (!hostVal || !hostVal.trim()) {
+      showAdbFeedback(false, "Hãy nhập IP:Cổng kết nối hiển thị ở mục Gỡ lỗi không dây trên điện thoại.");
+      return;
+    }
+    showAdbFeedback(true, "Đang kết nối tới " + hostVal.trim() + "...");
+    fetch("/api/adb/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host: hostVal.trim() })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { statusCode: r.status, data: d }; }); })
+      .then(function (wrap) {
+        var res = wrap.data || {};
+        if (wrap.statusCode !== 200) {
+          var errMsg = res.error || "Chỉ hỗ trợ điều khiển ADB từ Dashboard trên Laptop (127.0.0.1).";
+          showAdbFeedback(false, "✕ " + errMsg);
+          toast(errMsg);
+          return;
+        }
+        if (res.status) renderAdbStatus(res.status);
+        var devs = (res.status && res.status.Devices) ? res.status.Devices : [];
+        if (res.ok && devs.length > 0) {
+          showAdbFeedback(true, "✓ " + (res.message || "Kết nối thành công!") + " Đang mở màn hình điện thoại...");
+          toast("✓ Đã kết nối! Đang chiếu màn hình ĐT lên Stage...");
+          var targetSerial = devs[0].Serial;
+          fetch("/api/adb/web-stream", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ active: true, serial: targetSerial })
+          }).then(function (r2) { return r2.json(); }).then(function (r2d) {
+            if (r2d.status) renderAdbStatus(r2d.status);
+          });
+        } else {
+          var failTxt = res.message || "Không kết nối được. Hãy kiểm tra lại số cổng trên màn hình Gỡ lỗi không dây (cổng sẽ đổi mỗi lần bật lại).";
+          showAdbFeedback(false, "✕ " + failTxt);
+          toast(failTxt);
+        }
+      })
+      .catch(function (e) {
+        showAdbFeedback(false, "✕ Lỗi kết nối API: " + e.message);
+      });
+  }
+
   els.btnRefreshAdb.onclick = refreshAdb;
   els.btnStageRefreshAdb.onclick = refreshAdb;
   els.btnStagePair.onclick = function () {
+    var host = els.stagePairHost.value.trim();
+    var code = els.stagePairCode.value.trim();
+    showAdbFeedback(true, "Đang ghép đôi với " + host + "...");
     fetch("/api/adb/pair", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ host: els.stagePairHost.value, code: els.stagePairCode.value })
-    }).then(function (r) { return r.json(); }).then(function (res) {
-      toast(res.message || "Đã gửi lệnh ghép đôi ADB");
-      if (res.status) renderAdbStatus(res.status);
-    });
+      body: JSON.stringify({ host: host, code: code })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { statusCode: r.status, data: d }; }); })
+      .then(function (wrap) {
+        var res = wrap.data || {};
+        if (wrap.statusCode !== 200) {
+          showAdbFeedback(false, "✕ " + (res.error || "Lỗi xác thực"));
+          return;
+        }
+        if (res.status) renderAdbStatus(res.status);
+        if (res.ok) {
+          showAdbFeedback(true, "✓ " + res.message + " — Bây giờ hãy kiểm tra IP:Cổng ở bước 2 rồi bấm '⚡ Kết nối'!");
+          toast("✓ Ghép đôi thành công! Đang quét cổng kết nối...");
+          setTimeout(function () {
+            fetch("/api/adb/status").then(function (r) { return r.json(); }).then(function (st) {
+              renderAdbStatus(st);
+              var devs = st.Devices || [];
+              if (devs.length > 0 && !st.WebStreamRunning) {
+                fetch("/api/adb/web-stream", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ active: true, serial: devs[0].Serial })
+                });
+              }
+            });
+          }, 900);
+        } else {
+          showAdbFeedback(false, "✕ Ghép đôi thất bại: " + (res.message || "Sai mã 6 số hoặc cổng ghép đôi đã hết hạn."));
+          toast("Ghép đôi thất bại!");
+        }
+      });
   };
   els.btnStageConnect.onclick = function () {
-    fetch("/api/adb/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ host: els.stageConnectHost.value })
-    }).then(function (r) { return r.json(); }).then(function (res) {
-      toast(res.message || "Đã gửi lệnh kết nối ADB");
-      if (res.status) renderAdbStatus(res.status);
-    });
+    connectWirelessAndShow(els.stageConnectHost.value);
   };
   els.btnAdbConnect.onclick = function () {
-    fetch("/api/adb/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ host: els.adbWifiIp.value })
-    }).then(function (r) { return r.json(); }).then(function (res) {
-      toast(res.message || "Đã gửi lệnh ADB connect");
-      if (res.status) renderAdbStatus(res.status);
-    });
+    connectWirelessAndShow(els.adbWifiIp.value);
   };
 
   function sendAdbInput(payload) {
@@ -620,8 +816,30 @@
       body: JSON.stringify({ active: nextActive, serial: els.stageAdbDeviceSelect.value || "" })
     }).then(function (r) { return r.json(); }).then(function (res) {
       if (res.status) renderAdbStatus(res.status);
+      if (!nextActive) {
+        clearPhoneMirrorCanvas("Đã dừng chiếu màn hình ĐT");
+      }
       toast(nextActive ? "Đang chiếu màn hình Android lên Stage..." : "Đã dừng chiếu Web ADB.");
     });
+  };
+
+  els.btnStageDisconnectAdb.onclick = function () {
+    var serial = els.stageAdbDeviceSelect.value || "";
+    forceShowWireless = false;
+    fetch("/api/adb/disconnect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      clearPhoneMirrorCanvas("Đã thoát chế độ điều khiển điện thoại");
+      if (res.status) renderAdbStatus(res.status);
+      toast(res.message || "Đã ngắt kết nối thiết bị!");
+    });
+  };
+
+  els.btnToggleWirelessPanel.onclick = function () {
+    forceShowWireless = !forceShowWireless;
+    if (adbStatusCache) renderAdbStatus(adbStatusCache);
   };
 
   // Interactive Tap & Swipe directly on Phone Mirror Canvas
@@ -689,9 +907,354 @@
     toast("Đã gửi lệnh mở link trên Điện thoại!");
   };
 
+  function updateActiveWindow(w) {
+    if (!w) return;
+    els.activeWindowBadge.textContent = "App đang mở: " + (w.ProcessName || "Desktop") + " → Profile tự động: " + (w.Profile || "Default");
+  }
+
+  function renderDeckStudio() {
+    var list = deckButtons.filter(function (b) { return (b.Profile || "Default") === selectedDeckProfile; });
+    if (!list.length) {
+      els.deckPreviewGrid.innerHTML = '<div class="empty-hint">Chưa có nút nào trong profile ' + escapeHtml(selectedDeckProfile) + '. Hãy thêm ở dưới!</div>';
+      return;
+    }
+    els.deckPreviewGrid.innerHTML = "";
+    list.forEach(function (b) {
+      var tile = document.createElement("div");
+      tile.className = "deck-tile " + (b.Accent || "");
+      tile.innerHTML =
+        "<button class='d-del' title='Xóa nút'>✕</button>" +
+        "<div class='d-ico'>" + escapeHtml(b.Icon) + "</div>" +
+        "<div class='d-lbl'>" + escapeHtml(b.Label) + "</div>" +
+        "<div class='d-val'>" + escapeHtml(b.ActionType + ": " + b.ActionValue) + "</div>";
+      tile.onclick = function (e) {
+        if (e.target && e.target.classList.contains("d-del")) return;
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "deck_exec", id: b.Id }));
+        toast("Đã chạy nút: " + b.Label);
+      };
+      tile.querySelector(".d-del").onclick = function (e) {
+        e.stopPropagation();
+        fetch("/api/deck?id=" + encodeURIComponent(b.Id), { method: "DELETE" })
+          .then(function (r) { return r.json(); })
+          .then(function (res) { if (res.buttons) { deckButtons = res.buttons; renderDeckStudio(); } });
+      };
+      els.deckPreviewGrid.appendChild(tile);
+    });
+  }
+
+  function renderAndroidSync(bat, notifs, fresh) {
+    if (bat && bat.Level >= 0) {
+      els.batteryMetricPill.style.display = "flex";
+      els.metricBattery.textContent = bat.Level + "%" + (bat.Charging ? " ⚡" : "");
+      els.notifBatteryBadge.textContent = "Pin: " + bat.Level + "%" + (bat.Charging ? " (Đang sạc)" : "") + (bat.TemperatureC ? (" • " + bat.TemperatureC + "°C") : "");
+    }
+    var items = notifs || [];
+    if (!items.length) {
+      els.notifsList.innerHTML = '<div class="empty-hint">Chưa có thông báo mới từ điện thoại (hoặc chưa kết nối ADB).</div>';
+    } else {
+      els.notifsList.innerHTML = "";
+      items.forEach(function (n) {
+        var card = document.createElement("div");
+        card.className = "notif-card";
+        card.innerHTML =
+          "<div class='notif-top'><span>" + escapeHtml(n.AppLabel || n.PackageName) + "</span><span>" + escapeHtml(n.SeenAt || "") + "</span></div>" +
+          "<div class='notif-title'>" + escapeHtml(n.Title || "(Không tiêu đề)") + "</div>" +
+          "<div class='notif-body'>" + escapeHtml(n.Text || "") + "</div>";
+        els.notifsList.appendChild(card);
+      });
+    }
+    if (fresh && fresh.length) {
+      var latest = fresh[0];
+      toast("🔔 [" + (latest.AppLabel || "ĐT") + "] " + (latest.Title || "") + ": " + (latest.Text || ""));
+    }
+  }
+
+  document.querySelectorAll("[data-dprof]").forEach(function (btn) {
+    btn.onclick = function () {
+      document.querySelectorAll("[data-dprof]").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      selectedDeckProfile = btn.getAttribute("data-dprof");
+      renderDeckStudio();
+    };
+  });
+
+  els.btnDeckAdd.onclick = function () {
+    var payload = {
+      Profile: selectedDeckProfile,
+      Icon: els.deckNewIcon.value || "⚡",
+      Label: els.deckNewLabel.value || "Nút mới",
+      ActionType: els.deckNewType.value || "combo",
+      ActionValue: els.deckNewValue.value || "",
+      Accent: els.deckNewAccent.value || ""
+    };
+    fetch("/api/deck/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.buttons) { deckButtons = res.buttons; renderDeckStudio(); }
+      els.deckNewLabel.value = "";
+      els.deckNewValue.value = "";
+      toast("Đã thêm nút vào " + selectedDeckProfile + "!");
+    });
+  };
+
+  els.btnDeckReset.onclick = function () {
+    fetch("/api/deck/reset", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.buttons) { deckButtons = res.buttons; renderDeckStudio(); }
+      toast("Đã khôi phục Stream Deck mặc định!");
+    });
+  };
+
+  els.btnNotifOpenPhone.onclick = function () {
+    var serial = els.stageAdbDeviceSelect.value || "";
+    fetch("/api/adb/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial, maxSize: 1280, maxFps: 60, turnScreenOff: els.chkScrcpyOff.checked })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      toast(res.ok ? "Đang mở cửa sổ điều khiển ĐT!" : "Chưa có thiết bị Android ADB sẵn sàng.");
+    });
+  };
+
+  function renderEdgeState(st) {
+    if (!st) return;
+    els.btnEdgeSwitch.textContent = st.enabled ? "🖱️ Xuyên mép: BẬT" : "🖱️ Xuyên mép: Tắt";
+    els.btnEdgeSwitch.classList.toggle("btn-accent", !!st.enabled);
+    if (st.inPhone) {
+      var rect = els.phoneMirrorCanvas.getBoundingClientRect();
+      var vRect = els.mirrorViewport.getBoundingClientRect();
+      if (rect.width > 10 && rect.height > 10) {
+        els.edgeVirtualCursor.style.display = "block";
+        els.edgeVirtualCursor.style.left = (rect.left - vRect.left + (st.vx || 0.5) * rect.width) + "px";
+        els.edgeVirtualCursor.style.top = (rect.top - vRect.top + (st.vy || 0.5) * rect.height) + "px";
+      }
+    } else {
+      els.edgeVirtualCursor.style.display = "none";
+    }
+  }
+
+  function updateEdgeConfig(enabled) {
+    fetch("/api/edge/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: enabled,
+        edge: els.edgeSideSelect.value || "right",
+        serial: els.stageAdbDeviceSelect.value || ""
+      })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      toast(res.enabled ? ("Đã bật Kéo chuột xuyên mép (" + res.edge + "). Di chuột chạm mép để sang ĐT, bấm ESC để về!") : "Đã tắt Kéo chuột xuyên mép.");
+    });
+  }
+
+  els.btnEdgeSwitch.onclick = function () {
+    var next = !(statusData && statusData.edgeSwitch && statusData.edgeSwitch.enabled);
+    updateEdgeConfig(next);
+  };
+  els.edgeSideSelect.onchange = function () {
+    if (statusData && statusData.edgeSwitch && statusData.edgeSwitch.enabled) {
+      updateEdgeConfig(true);
+    }
+  };
+
+  els.chkKeepAwake.onchange = function () {
+    fetch("/api/power/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keepAwake: els.chkKeepAwake.checked })
+    }).then(function () { toast(els.chkKeepAwake.checked ? "Đã bật giữ màn hình PC luôn sáng!" : "Đã tắt Keep-Awake."); });
+  };
+  els.chkProximityLock.onchange = function () {
+    fetch("/api/power/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proximityLock: els.chkProximityLock.checked, delaySec: 15 })
+    }).then(function () { toast(els.chkProximityLock.checked ? "Đã bật Tự khóa PC sau 15s khi ĐT mất kết nối!" : "Đã tắt Proximity Auto-Lock."); });
+  };
+
+  function runOcr(target) {
+    toast("Đang quét chữ (" + target + ")...");
+    fetch("/api/ocr/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: target, copyToClipboard: true })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.text) {
+        els.ocrResultText.value = res.text;
+        toast("Đã tách chữ & đẩy vào Clipboard 2 chiều!");
+      } else {
+        toast(res.error || "Không tìm thấy chữ nào trong khung hình.");
+      }
+    });
+  }
+
+  function refreshAiModels() {
+    fetch("/api/ai/status").then(function (r) { return r.json(); }).then(function (st) {
+      els.aiModelSelect.innerHTML = "";
+      var models = st.models || [];
+      if (!st.online || !models.length) {
+        var opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = st.online ? "Chưa có model Ollama" : "Ollama chưa chạy (11434)";
+        els.aiModelSelect.appendChild(opt);
+        return;
+      }
+      models.forEach(function (m) {
+        var opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        els.aiModelSelect.appendChild(opt);
+      });
+    });
+  }
+
+  function askAi(promptText) {
+    var model = els.aiModelSelect.value;
+    if (!model) { toast("Hãy bật ứng dụng Ollama trên máy để dùng AI nội bộ!"); return; }
+    els.aiAnswerText.value = "Đang suy nghĩ với " + model + "...";
+    fetch("/api/ai/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: model, prompt: promptText, context: els.ocrResultText.value })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      els.aiAnswerText.value = res.ok ? (res.answer || "") : (res.error || "Lỗi gọi Ollama");
+    });
+  }
+
+  els.btnOcrLaptop.onclick = function () { runOcr("laptop"); };
+  els.btnOcrPhone.onclick = function () { runOcr("phone"); };
+  els.btnOcrCopy.onclick = function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(els.ocrResultText.value);
+    toast("Đã copy!");
+  };
+  els.btnAiRefresh.onclick = refreshAiModels;
+  els.btnAiAsk.onclick = function () {
+    if (!els.aiPromptInput.value.trim()) return;
+    askAi(els.aiPromptInput.value.trim());
+  };
+  document.querySelectorAll("[data-aiprompt]").forEach(function (btn) {
+    btn.onclick = function () { askAi(btn.getAttribute("data-aiprompt")); };
+  });
+
+  function renderTunnelStatus(t) {
+    if (!t) return;
+    if (t.installing) {
+      els.tunnelStatusLabel.textContent = "⏳ Đang tải cloudflared.exe...";
+      els.btnTunnelToggle.disabled = true;
+    } else if (t.running) {
+      els.tunnelStatusLabel.textContent = t.publicUrl ? ("🟢 Online: " + t.publicUrl) : "🟡 Đang mở đường hầm...";
+      els.btnTunnelToggle.disabled = false;
+      els.btnTunnelToggle.textContent = "⏹ Tắt Tunnel";
+    } else if (!t.available) {
+      els.tunnelStatusLabel.textContent = "🌐 Chưa có cloudflared.exe";
+      els.btnTunnelToggle.disabled = false;
+      els.btnTunnelToggle.textContent = "⬇ Tải & Bật 4G";
+    } else {
+      els.tunnelStatusLabel.textContent = "🌐 Tunnel 4G: Đang tắt";
+      els.btnTunnelToggle.disabled = false;
+      els.btnTunnelToggle.textContent = "🌐 Bật Tunnel 4G";
+    }
+  }
+
+  function renderPowerTimer(pt) {
+    if (!pt || !pt.remainingSeconds || pt.remainingSeconds <= 0) {
+      els.powerTimerPill.style.display = "none";
+      els.btnCancelPowerTimer.style.display = "none";
+      return;
+    }
+    var m = Math.floor(pt.remainingSeconds / 60);
+    var s = pt.remainingSeconds % 60;
+    els.powerTimerPill.style.display = "flex";
+    els.btnCancelPowerTimer.style.display = "inline-block";
+    els.metricPowerTimer.textContent = (pt.action || "sleep").toUpperCase() + " " + m + ":" + (s < 10 ? "0" + s : s);
+  }
+
+  function renderAuditLog(entries) {
+    if (!entries || !entries.length) {
+      els.auditLogList.innerHTML = '<div class="empty-hint">Chưa có sự kiện nào.</div>';
+      return;
+    }
+    els.auditLogList.innerHTML = "";
+    entries.forEach(function (e) {
+      var card = document.createElement("div");
+      card.className = "notif-card";
+      card.innerHTML =
+        "<div class='notif-top'><span>" + escapeHtml(e.Event) + "</span><span>" + escapeHtml(e.Time) + "</span></div>" +
+        "<div class='notif-body'>" + escapeHtml(e.Detail) + "</div>";
+      els.auditLogList.appendChild(card);
+    });
+  }
+
+  document.querySelectorAll("[data-qrmode]").forEach(function (b) {
+    b.onclick = function () {
+      document.querySelectorAll("[data-qrmode]").forEach(function (x) { x.classList.remove("active"); });
+      b.classList.add("active");
+      qrMode = b.getAttribute("data-qrmode");
+      updateQrAndUrl();
+    };
+  });
+
+  els.btnTunnelToggle.onclick = function () {
+    var t = statusData && statusData.tunnel;
+    if (t && t.running) {
+      fetch("/api/tunnel/stop", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        if (statusData) statusData.tunnel = res.tunnel;
+        renderTunnelStatus(res.tunnel);
+        updateQrAndUrl();
+        toast("Đã tắt Cloudflare Tunnel.");
+      });
+    } else if (!t || !t.available) {
+      toast("Đang tải cloudflared.exe (~30MB)...");
+      fetch("/api/tunnel/install", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.tunnel) renderTunnelStatus(res.tunnel);
+      });
+    } else {
+      toast("Đang mở Tunnel Từ Xa (tự bật bảo mật PIN)...");
+      fetch("/api/tunnel/start", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        if (statusData) statusData.tunnel = res.tunnel;
+        renderTunnelStatus(res.tunnel);
+        qrMode = "tunnel";
+        document.querySelectorAll("[data-qrmode]").forEach(function (x) { x.classList.toggle("active", x.getAttribute("data-qrmode") === "tunnel"); });
+        updateQrAndUrl();
+      });
+    }
+  };
+
+  els.btnPanicReset.onclick = function () {
+    fetch("/api/security/panic", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+      toast("🚨 Đã ngắt " + (res.kicked || 0) + " thiết bị & đổi sang PIN mới: " + (res.pin || ""));
+    });
+  };
+
+  document.querySelectorAll("[data-pwr]").forEach(function (b) {
+    b.onclick = function () {
+      var act = b.getAttribute("data-pwr");
+      var mins = Number(b.getAttribute("data-mins") || 0);
+      fetch("/api/power/timer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: act, minutes: mins })
+      }).then(function () {
+        toast(mins > 0 ? ("⏰ Đã hẹn giờ " + act + " sau " + mins + " phút") : ("Đã thực thi: " + act));
+      });
+    };
+  });
+
+  function cancelPowerTimer() {
+    fetch("/api/power/timer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cancel: true })
+    }).then(function () { toast("Đã hủy hẹn giờ nguồn!"); });
+  }
+  els.btnCancelPowerTimer.onclick = cancelPowerTimer;
+  els.powerTimerPill.onclick = cancelPowerTimer;
+
   setInterval(refreshAdb, 5000);
 
   connectWs();
   refreshFiles();
   refreshAdb();
+  refreshAiModels();
 })();

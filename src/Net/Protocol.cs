@@ -13,6 +13,72 @@ namespace NexLink.Net
     {
         public const byte FRAME_LAPTOP_SCREEN = 0x01;
         public const byte FRAME_PHONE_MIRROR = 0x02;
+        public const byte FRAME_LAPTOP_AUDIO = 0x03;
+        public const byte FRAME_LAPTOP_TILE = 0x04;
+
+        /// <summary>
+        /// Packs a dirty-region tile update packet (0x04):
+        /// [0] = 0x04
+        /// [1..2] = fullW, [3..4] = fullH
+        /// [5..6] = tileX, [7..8] = tileY
+        /// [9..10] = tileW, [11..12] = tileH
+        /// [13..N] = JPEG payload
+        /// </summary>
+        public static byte[] PackTileFrame(int fullW, int fullH, int tx, int ty, int tw, int th, byte[] payload)
+        {
+            int len = payload != null ? payload.Length : 0;
+            byte[] pkt = new byte[13 + len];
+            pkt[0] = FRAME_LAPTOP_TILE;
+            pkt[1] = (byte)(fullW & 0xFF); pkt[2] = (byte)((fullW >> 8) & 0xFF);
+            pkt[3] = (byte)(fullH & 0xFF); pkt[4] = (byte)((fullH >> 8) & 0xFF);
+            pkt[5] = (byte)(tx & 0xFF); pkt[6] = (byte)((tx >> 8) & 0xFF);
+            pkt[7] = (byte)(ty & 0xFF); pkt[8] = (byte)((ty >> 8) & 0xFF);
+            pkt[9] = (byte)(tw & 0xFF); pkt[10] = (byte)((tw >> 8) & 0xFF);
+            pkt[11] = (byte)(th & 0xFF); pkt[12] = (byte)((th >> 8) & 0xFF);
+            if (len > 0) Buffer.BlockCopy(payload, 0, pkt, 13, len);
+            return pkt;
+        }
+
+        public static bool TryUnpackTileFrame(byte[] pkt, out int fullW, out int fullH, out int tx, out int ty, out int tw, out int th, out byte[] payload)
+        {
+            fullW = fullH = tx = ty = tw = th = 0;
+            payload = null;
+            if (pkt == null || pkt.Length < 13 || pkt[0] != FRAME_LAPTOP_TILE) return false;
+            fullW = pkt[1] | (pkt[2] << 8);
+            fullH = pkt[3] | (pkt[4] << 8);
+            tx = pkt[5] | (pkt[6] << 8);
+            ty = pkt[7] | (pkt[8] << 8);
+            tw = pkt[9] | (pkt[10] << 8);
+            th = pkt[11] | (pkt[12] << 8);
+            int len = pkt.Length - 13;
+            payload = new byte[len];
+            if (len > 0) Buffer.BlockCopy(pkt, 13, payload, 0, len);
+            return true;
+        }
+
+        /// <summary>
+        /// Packs a PCM16 audio binary frame:
+        /// [0] = FRAME_LAPTOP_AUDIO (0x03)
+        /// [1..2] = sampleRate (uint16 LE)
+        /// [3] = channels (1 or 2)
+        /// [4] = bitsPerSample (16)
+        /// [5..N] = PCM int16 LE bytes
+        /// </summary>
+        public static byte[] PackAudioFrame(int sampleRate, int channels, byte[] pcmBytes)
+        {
+            int len = pcmBytes != null ? pcmBytes.Length : 0;
+            byte[] pkt = new byte[5 + len];
+            pkt[0] = FRAME_LAPTOP_AUDIO;
+            pkt[1] = (byte)(sampleRate & 0xFF);
+            pkt[2] = (byte)((sampleRate >> 8) & 0xFF);
+            pkt[3] = (byte)(channels & 0xFF);
+            pkt[4] = 16;
+            if (len > 0)
+            {
+                Buffer.BlockCopy(pcmBytes, 0, pkt, 5, len);
+            }
+            return pkt;
+        }
 
         public static string ToJson(object value)
         {

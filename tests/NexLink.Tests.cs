@@ -20,12 +20,23 @@ namespace NexLink.Tests
         {
             Console.WriteLine("Running NexLink Studio Automated Tests...");
             Run("Protocol_PackUnpack", TestProtocolPackUnpack);
+            Run("Protocol_PackAudioFrame", TestProtocolAudio);
+            Run("Protocol_PackUnpackTileFrame", TestProtocolTile);
             Run("FileTransfer_SecurityAndCrud", TestFileTransferSecurityAndCrud);
             Run("ScreenStreamer_CapturesValidJpeg", TestScreenStreamer);
+            Run("ScreenStreamer_SmartTileDiff", TestScreenStreamerSmart);
             Run("InputInjector_MappingAndKeys", TestInputInjector);
             Run("AdbBridge_ParseDevices", TestAdbParseDevices);
             Run("AdbBridge_HelpersAndReleaseUrl", TestAdbHelpers);
+            Run("WindowTracker_Profiles", TestWindowTracker);
+            Run("DeckProfileManager_CrudAndPersistence", TestDeckProfileManager);
+            Run("AdbNotificationWatcher_Parsers", TestAdbNotificationWatcher);
+            Run("AudioStreamer_InitAndDispose", TestAudioStreamer);
+            Run("OcrAiService_ExtractTextFromBitmap", TestOcrService);
+            Run("EdgeSwitch_ConfigureAndDispose", TestEdgeSwitch);
             Run("Server_FindAvailablePortPair", TestPortFallback);
+            Run("EmbeddedWebResources_ServeWithoutDiskWebDir", TestEmbeddedWebFallback);
+            Run("V5_TunnelPowerAuditAndLocalSpoofGuard", TestTunnelAndPowerAndAudit);
             Run("LiveHost_HttpAndWebSocketE2E", TestLiveHostE2E);
 
             Console.WriteLine(string.Format("\nResults: {0} passed, {1} failed", _passed, _failed));
@@ -72,6 +83,27 @@ namespace NexLink.Tests
             Assert(!bad, "Short packet should fail");
         }
 
+        private static void TestProtocolAudio()
+        {
+            byte[] pcm = new byte[] { 0x01, 0x02, 0x03, 0x04 };
+            byte[] pkt = Protocol.PackAudioFrame(48000, 2, pcm);
+            Assert(pkt.Length == 9, "Audio packet length mismatch");
+            Assert(pkt[0] == Protocol.FRAME_LAPTOP_AUDIO, "Audio frame type mismatch");
+            Assert((pkt[1] | (pkt[2] << 8)) == 48000, "Sample rate mismatch");
+            Assert(pkt[3] == 2 && pkt[4] == 16, "Channel/bit depth mismatch");
+        }
+
+        private static void TestProtocolTile()
+        {
+            byte[] jpg = new byte[] { 0xFF, 0xD8, 0x55, 0x66, 0xFF, 0xD9 };
+            byte[] pkt = Protocol.PackTileFrame(1280, 720, 320, 180, 640, 360, jpg);
+            int fw, fh, tx, ty, tw, th;
+            byte[] outJpg;
+            bool ok = Protocol.TryUnpackTileFrame(pkt, out fw, out fh, out tx, out ty, out tw, out th, out outJpg);
+            Assert(ok && fw == 1280 && fh == 720 && tx == 320 && ty == 180 && tw == 640 && th == 360, "Tile header mismatch");
+            Assert(outJpg.Length == jpg.Length && outJpg[2] == 0x55, "Tile payload mismatch");
+        }
+
         private static void TestFileTransferSecurityAndCrud()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "nexlink_test_" + Guid.NewGuid().ToString("N"));
@@ -110,6 +142,28 @@ namespace NexLink.Tests
             Assert(w > 0 && h > 0, "Invalid capture dimensions");
             Assert(jpg != null && jpg.Length > 100, "JPEG too small");
             Assert(jpg[0] == 0xFF && jpg[1] == 0xD8, "Missing JPEG SOI marker");
+        }
+
+        private static void TestScreenStreamerSmart()
+        {
+            ScreenStreamer s = new ScreenStreamer();
+            int fw, fh, tx, ty, tw, th;
+            bool isTile;
+            byte[] first = s.CaptureSmartFrame(true, out fw, out fh, out isTile, out tx, out ty, out tw, out th);
+            Assert(first != null && first.Length > 100 && !isTile, "First smart frame should be full keyframe");
+            byte[] second = s.CaptureSmartFrame(false, out fw, out fh, out isTile, out tx, out ty, out tw, out th);
+            // Second frame may be null (idle skip), tile patch, or full depending on desktop activity
+            if (second != null)
+            {
+                Assert(second[0] == 0xFF && second[1] == 0xD8, "Second frame JPEG header invalid");
+            }
+
+            s.FocusActiveWindow = true;
+            Rectangle cap = s.GetActiveCaptureBounds();
+            Assert(cap.Width > 0 && cap.Height > 0, "FocusActiveWindow bounds invalid");
+            double cx, cy;
+            s.TryGetNormalizedCursor(out cx, out cy);
+            Assert(cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0, "Normalized cursor out of bounds");
         }
 
         private static void TestInputInjector()
@@ -180,6 +234,141 @@ namespace NexLink.Tests
             }
         }
 
+        private static void TestWindowTracker()
+        {
+            Assert(WindowTracker.MapProcessToProfile("code", "main.cs") == "Dev", "VS Code -> Dev");
+            Assert(WindowTracker.MapProcessToProfile("chrome", "GitHub") == "Browser", "Chrome -> Browser");
+            Assert(WindowTracker.MapProcessToProfile("msedge", "YouTube - Video") == "Media", "YouTube -> Media");
+            Assert(WindowTracker.MapProcessToProfile("winword", "Doc1") == "Office", "Word -> Office");
+            ActiveWindowSnapshot snap = WindowTracker.GetActiveWindow();
+            Assert(snap != null && !string.IsNullOrEmpty(snap.Profile), "ActiveWindow snapshot invalid");
+        }
+
+        private static void TestDeckProfileManager()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "nexlink_deck_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                DeckProfileManager mgr = new DeckProfileManager(tmp);
+                List<DeckButtonItem> initial = mgr.GetAll();
+                Assert(initial.Count >= 20, "Expected seeded default buttons");
+
+                DeckButtonItem added = mgr.AddOrUpdate(new DeckButtonItem
+                {
+                    Profile = "Dev",
+                    Label = "Build",
+                    Icon = "🔨",
+                    Accent = "cyan",
+                    ActionType = "combo",
+                    ActionValue = "CTRL+SHIFT+B"
+                });
+                Assert(!string.IsNullOrEmpty(added.Id), "Added button should get ID");
+
+                DeckProfileManager reloaded = new DeckProfileManager(tmp);
+                Assert(reloaded.FindById(added.Id) != null, "Button should persist to disk");
+                Assert(reloaded.Delete(added.Id), "Delete should succeed");
+                Assert(reloaded.FindById(added.Id) == null, "Deleted button should be gone");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
+        }
+
+        private static void TestAdbNotificationWatcher()
+        {
+            string batDump = "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  level: 78\n  temperature: 345\n";
+            AndroidBatteryInfo bat = AdbNotificationWatcher.ParseBattery(batDump);
+            Assert(bat.Level == 78 && bat.Charging && Math.Abs(bat.TemperatureC - 34.5) < 0.2, "Battery parse mismatch");
+
+            string notifDump =
+                "  NotificationRecord(0x1 pkg=com.android.systemui user=UserHandle{0} id=1)\n    android.title=String (System)\n    android.text=String (USB)\n" +
+                "  NotificationRecord(0x4 pkg=com.miui.newhome user=UserHandle{0} id=4)\n    android.title=String (Home)\n    android.text=String (Internal)\n" +
+                "  NotificationRecord(0x2 pkg=com.zing.zalo user=UserHandle{0} id=2)\n    android.title=String (Minh)\n    android.text=SpannableString (Quà tặng 9K — Zalo)\n" +
+                "  NotificationRecord(0x3 pkg=com.zing.zalo user=UserHandle{0} id=3)\n    android.title=String (Minh)\n    android.text=SpannableString (Quà tặng 9K — Zalo)\n";
+            List<AndroidNotificationItem> items = AdbNotificationWatcher.ParseNotifications(notifDump);
+            Assert(items.Count == 1, "Expected 1 deduplicated non-system notification, got " + items.Count);
+            Assert(items[0].AppLabel == "Zalo" && items[0].Title == "Minh" && items[0].Text == "Quà tặng 9K — Zalo", "Notification fields mismatch: " + items[0].Text);
+        }
+
+        private static void TestAudioStreamer()
+        {
+            using (AudioStreamer audio = new AudioStreamer())
+            {
+                string err;
+                bool started = audio.TryStart(out err);
+                if (started)
+                {
+                    bool hasSound;
+                    audio.ReadAvailablePcm16(out hasSound);
+                    Assert(audio.SampleRate > 0 && audio.Channels > 0, "Invalid audio format");
+                }
+                else
+                {
+                    Assert(!string.IsNullOrEmpty(err), "Failed audio start should return reason");
+                }
+            }
+        }
+
+        private static void TestOcrService()
+        {
+            byte[] pngBytes;
+            using (Bitmap bmp = new Bitmap(520, 120))
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (Font f = new Font("Arial", 28, FontStyle.Bold))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                g.Clear(Color.White);
+                g.DrawString("NEXLINK OCR 3000", f, Brushes.Black, 16, 30);
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                pngBytes = ms.ToArray();
+            }
+
+            string err;
+            string txt = OcrAiService.ExtractTextFromImageBytes(pngBytes, out err);
+            Assert(txt.IndexOf("NEXLINK", StringComparison.OrdinalIgnoreCase) >= 0, "OCR missed NEXLINK: " + txt + " err=" + err);
+            Assert(txt.IndexOf("3000", StringComparison.OrdinalIgnoreCase) >= 0, "OCR missed 3000: " + txt);
+        }
+
+        private static void TestEdgeSwitch()
+        {
+            ScreenStreamer s = new ScreenStreamer();
+            AdbBridge adb = new AdbBridge(AppDomain.CurrentDomain.BaseDirectory);
+            using (EdgeSwitchService edge = new EdgeSwitchService(s, adb, null))
+            {
+                edge.Configure(false, "left", "");
+                Assert(!edge.Enabled && edge.Edge == "left", "EdgeSwitch config mismatch");
+            }
+        }
+
+        private static void TestEmbeddedWebFallback()
+        {
+            string missingWeb = Path.Combine(Path.GetTempPath(), "nonexistent_web_" + Guid.NewGuid().ToString("N"));
+            string dataDir = Path.Combine(Path.GetTempPath(), "nexlink_emb_" + Guid.NewGuid().ToString("N"));
+            int port = 19925;
+            NexLinkHost host = new NexLinkHost(port, missingWeb, dataDir, "1111");
+            host.Start();
+            try
+            {
+                Thread.Sleep(150);
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Encoding = Encoding.UTF8;
+                    string desk = wc.DownloadString("http://127.0.0.1:" + port + "/desktop");
+                    string mob = wc.DownloadString("http://127.0.0.1:" + port + "/mobile");
+                    string qr = wc.DownloadString("http://127.0.0.1:" + port + "/shared/qrcode.js");
+                    Assert(desk.IndexOf("NexLink Studio", StringComparison.Ordinal) >= 0, "Embedded desktop.html failed");
+                    Assert(mob.IndexOf("pcCanvas", StringComparison.Ordinal) >= 0, "Embedded mobile.html failed");
+                    Assert(qr.IndexOf("NexQR", StringComparison.Ordinal) >= 0, "Embedded qrcode.js failed");
+                }
+            }
+            finally
+            {
+                host.Stop();
+                try { if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true); } catch { }
+            }
+        }
+
         private static void TestLiveHostE2E()
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
@@ -232,6 +421,59 @@ namespace NexLink.Tests
                     wc.UploadData("http://127.0.0.1:" + port + "/api/files/upload?bucket=shared&name=hello.txt", "POST", sampleBytes);
                     byte[] downloaded = wc.DownloadData("http://127.0.0.1:" + port + "/api/files/download?bucket=shared&name=hello.txt");
                     Assert(Encoding.UTF8.GetString(downloaded) == "NexLink_File_Payload_12345", "File download mismatch");
+
+                    // ADB disconnect & pair validation checks
+                    string discResp = wc.UploadString("http://127.0.0.1:" + port + "/api/adb/disconnect", "{\"serial\":\"\"}");
+                    Assert(discResp.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0, "ADB disconnect should succeed");
+
+                    string pairBad = wc.UploadString("http://127.0.0.1:" + port + "/api/adb/pair", "{\"host\":\"\",\"code\":\"\"}");
+                    Assert(pairBad.IndexOf("\"ok\":false", StringComparison.Ordinal) >= 0, "Empty ADB pair should report ok:false");
+
+                    // Deck & Android sync endpoints
+                    string deckJson = wc.DownloadString("http://127.0.0.1:" + port + "/api/deck");
+                    Assert(deckJson.IndexOf("\"buttons\"", StringComparison.Ordinal) >= 0, "Deck endpoint missing buttons");
+                    string syncJson = wc.DownloadString("http://127.0.0.1:" + port + "/api/android/sync");
+                    Assert(syncJson.IndexOf("\"battery\"", StringComparison.Ordinal) >= 0, "Android sync missing battery");
+
+                    string pwrResp = wc.UploadString("http://127.0.0.1:" + port + "/api/power/config", "{\"keepAwake\":false,\"proximityLock\":true,\"delaySec\":20}");
+                    Assert(pwrResp.IndexOf("\"proximityLock\":true", StringComparison.Ordinal) >= 0, "Power config failed");
+
+                    string edgeResp = wc.UploadString("http://127.0.0.1:" + port + "/api/edge/config", "{\"enabled\":false,\"edge\":\"right\"}");
+                    Assert(edgeResp.IndexOf("\"edge\":\"right\"", StringComparison.Ordinal) >= 0, "Edge config failed");
+
+                    // v5.0: viewerPin read-only auth, power timer, handoff URL validation, security audit
+                    string infoJson = wc.DownloadString("http://127.0.0.1:" + port + "/api/info");
+                    Assert(infoJson.IndexOf("\"viewerPin\":\"", StringComparison.Ordinal) >= 0, "/api/info missing viewerPin");
+                    int vpIdx = infoJson.IndexOf("\"viewerPin\":\"", StringComparison.Ordinal) + 13;
+                    int vpEnd = infoJson.IndexOf('"', vpIdx);
+                    string viewerPin = infoJson.Substring(vpIdx, vpEnd - vpIdx);
+                    Assert(viewerPin.Length >= 4, "viewerPin should be at least 4 chars");
+
+                    string viewAuthOk = wc.UploadString("http://127.0.0.1:" + port + "/api/auth", "{\"pin\":\"" + viewerPin + "\",\"mode\":\"view\"}");
+                    Assert(viewAuthOk.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0 && viewAuthOk.IndexOf("\"readOnly\":true", StringComparison.Ordinal) >= 0, "Viewer PIN auth should return readOnly:true");
+
+                    bool rejectedWrongViewPin = false;
+                    try
+                    {
+                        wc.UploadString("http://127.0.0.1:" + port + "/api/auth", "{\"pin\":\"0000\",\"mode\":\"view\"}");
+                    }
+                    catch (WebException wex)
+                    {
+                        HttpWebResponse r = wex.Response as HttpWebResponse;
+                        if (r != null && (int)r.StatusCode == 401) rejectedWrongViewPin = true;
+                    }
+                    Assert(rejectedWrongViewPin, "Wrong Viewer PIN must return 401");
+
+                    string pwrTimerOn = wc.UploadString("http://127.0.0.1:" + port + "/api/power/timer", "{\"action\":\"sleep\",\"minutes\":10}");
+                    Assert(pwrTimerOn.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0 && pwrTimerOn.IndexOf("\"sleep\"", StringComparison.Ordinal) >= 0, "Power timer schedule failed");
+                    string pwrTimerOff = wc.UploadString("http://127.0.0.1:" + port + "/api/power/timer", "{\"cancel\":true}");
+                    Assert(pwrTimerOff.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0 && pwrTimerOff.IndexOf("\"remainingSeconds\":0", StringComparison.Ordinal) >= 0, "Power timer cancel failed");
+
+                    string badHandoff = wc.UploadString("http://127.0.0.1:" + port + "/api/handoff/open-url", "{\"url\":\"javascript:alert(1)\"}");
+                    Assert(badHandoff.IndexOf("\"ok\":false", StringComparison.Ordinal) >= 0, "Unsafe handoff URL scheme must be rejected");
+
+                    string auditJson = wc.DownloadString("http://127.0.0.1:" + port + "/api/security/audit");
+                    Assert(auditJson.IndexOf("\"entries\"", StringComparison.Ordinal) >= 0, "/api/security/audit missing entries");
                 }
 
                 // WebSocket E2E: connect Desktop + Mobile, verify welcome, pong, Laptop Screen frame (0x01), and Phone Mirror forwarding (0x02)
@@ -258,9 +500,10 @@ namespace NexLink.Tests
                             string txt = Encoding.UTF8.GetString(data);
                             if (txt.IndexOf("\"welcome\"", StringComparison.Ordinal) >= 0) gotWelcome = true;
                         }
-                        else if (op == 0x02 && data.Length > 11 && data[0] == Protocol.FRAME_LAPTOP_SCREEN)
+                        else if (op == 0x02 && data.Length > 11 && (data[0] == Protocol.FRAME_LAPTOP_SCREEN || data[0] == Protocol.FRAME_LAPTOP_TILE))
                         {
-                            if (data[9] == 0xFF && data[10] == 0xD8) gotScreenFrame = true;
+                            int hdrOffset = (data[0] == Protocol.FRAME_LAPTOP_TILE) ? 13 : 9;
+                            if (data.Length > hdrOffset + 1 && data[hdrOffset] == 0xFF && data[hdrOffset + 1] == 0xD8) gotScreenFrame = true;
                         }
                     }
                     Assert(gotWelcome, "Mobile WS did not receive welcome");
@@ -295,6 +538,44 @@ namespace NexLink.Tests
                         }
                     }
                     Assert(deskGotMirror, "Desktop WS did not receive forwarded phone mirror frame");
+
+                    // Verify MJPEG OBS VirtualCam stream serves the latest 0x02 frame
+                    using (TcpClient mjpegTcp = new TcpClient("127.0.0.1", port))
+                    {
+                        mjpegTcp.ReceiveTimeout = 3000;
+                        Stream ms = mjpegTcp.GetStream();
+                        byte[] reqBytes = Encoding.ASCII.GetBytes("GET /stream/phone.mjpeg HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n");
+                        ms.Write(reqBytes, 0, reqBytes.Length);
+                        ms.Flush();
+                        byte[] buf = new byte[1024];
+                        int totalRead = 0;
+                        string headerAndFrame = "";
+                        while (totalRead < 512)
+                        {
+                            int r = ms.Read(buf, 0, buf.Length);
+                            if (r <= 0) break;
+                            totalRead += r;
+                            headerAndFrame += Encoding.ASCII.GetString(buf, 0, r);
+                            if (headerAndFrame.IndexOf("--nexlinkframe", StringComparison.Ordinal) >= 0 &&
+                                headerAndFrame.IndexOf("Content-Length: 6", StringComparison.Ordinal) >= 0)
+                            {
+                                break;
+                            }
+                        }
+                        Assert(headerAndFrame.IndexOf("multipart/x-mixed-replace", StringComparison.Ordinal) >= 0, "MJPEG missing multipart header");
+                        Assert(headerAndFrame.IndexOf("--nexlinkframe", StringComparison.Ordinal) >= 0, "MJPEG missing boundary frame");
+                    }
+                }
+
+                // v5.0: Panic button kicks connected mobile WS clients & rotates PINs
+                using (WebClient wcPanic = new WebClient())
+                {
+                    wcPanic.Encoding = Encoding.UTF8;
+                    wcPanic.Headers[HttpRequestHeader.ContentType] = "application/json";
+                    string panicResp = wcPanic.UploadString("http://127.0.0.1:" + port + "/api/security/panic", "{}");
+                    Assert(panicResp.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0, "Panic endpoint did not return ok:true");
+                    Assert(panicResp.IndexOf("\"pin\":\"", StringComparison.Ordinal) >= 0, "Panic endpoint did not rotate control PIN");
+                    Assert(panicResp.IndexOf("\"viewerPin\":\"", StringComparison.Ordinal) >= 0, "Panic endpoint did not rotate viewerPin");
                 }
             }
             finally
@@ -302,6 +583,49 @@ namespace NexLink.Tests
                 host.Stop();
                 try { if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true); } catch { }
             }
+        }
+
+        private static void TestTunnelAndPowerAndAudit()
+        {
+            Assert(TunnelManager.ExtractTryCloudflareUrl("2026 INF | https://swift-fox-99.trycloudflare.com |") == "https://swift-fox-99.trycloudflare.com", "ExtractTryCloudflareUrl failed");
+            Assert(TunnelManager.ExtractTryCloudflareUrl("no tunnel link here") == null, "ExtractTryCloudflareUrl should return null when absent");
+
+            Assert(PowerTimerService.NormalizeAction("Monitor_Off") == "monitor_off", "NormalizeAction monitor failed");
+            Assert(PowerTimerService.NormalizeAction("SLEEP") == "sleep", "NormalizeAction sleep failed");
+            Assert(PowerTimerService.NormalizeAction("shutdown") == "shutdown", "NormalizeAction shutdown failed");
+            Assert(PowerTimerService.NormalizeAction("lock") == "lock", "NormalizeAction lock failed");
+            Assert(PowerTimerService.NormalizeAction("rm_rf") == "", "NormalizeAction invalid action should be empty");
+
+            int callbackCount = 0;
+            using (PowerTimerService pts = new PowerTimerService(delegate(string act, int rem) { callbackCount++; }))
+            {
+                pts.Schedule("sleep", 5);
+                Assert(pts.RemainingSeconds > 240, "PowerTimerService remaining seconds mismatch");
+                Assert(callbackCount > 0, "PowerTimerService should invoke callback on Schedule");
+                pts.Cancel();
+                Assert(pts.RemainingSeconds == 0, "PowerTimerService Cancel should reset RemainingSeconds");
+            }
+
+            SecurityAuditLog audit = new SecurityAuditLog();
+            audit.Add("warn", "TEST_EVENT", "Sample detail");
+            Assert(audit.GetAll().Count == 1, "SecurityAuditLog Add/GetAll count mismatch");
+            audit.Clear();
+            Assert(audit.GetAll().Count == 0, "SecurityAuditLog Clear failed");
+
+            HttpRequestData localClean = new HttpRequestData { IsLocal = true, Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) };
+            Assert(NexLinkHost.IsTrueLocal(localClean), "Clean local request should be IsTrueLocal");
+
+            HttpRequestData cfHeader = new HttpRequestData { IsLocal = true, Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) };
+            cfHeader.Headers["cf-connecting-ip"] = "203.0.113.5";
+            Assert(!NexLinkHost.IsTrueLocal(cfHeader), "cf-connecting-ip must defeat IsTrueLocal spoof");
+
+            HttpRequestData xffHeader = new HttpRequestData { IsLocal = true, Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) };
+            xffHeader.Headers["x-forwarded-for"] = "203.0.113.5";
+            Assert(!NexLinkHost.IsTrueLocal(xffHeader), "x-forwarded-for must defeat IsTrueLocal spoof");
+
+            HttpRequestData cfHost = new HttpRequestData { IsLocal = true, Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) };
+            cfHost.Headers["host"] = "demo-app.trycloudflare.com";
+            Assert(!NexLinkHost.IsTrueLocal(cfHost), "trycloudflare.com Host header must defeat IsTrueLocal spoof");
         }
 
         private static void WsHandshake(Stream stream, string hostHeader, string path)

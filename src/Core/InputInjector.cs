@@ -304,6 +304,69 @@ namespace NexLink.Core
             return true;
         }
 
+        public static void SetKeyHold(string keyName, bool down)
+        {
+            ushort vk;
+            if (!TryResolveKey(keyName, out vk)) return;
+            INPUT[] inputs = new INPUT[] { CreateVkInput(vk, !down) };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void SyncHeldKeys(HashSet<ushort> heldKeys, IList<string> desiredNames)
+        {
+            if (heldKeys == null) return;
+            HashSet<ushort> desired = new HashSet<ushort>();
+            if (desiredNames != null)
+            {
+                for (int i = 0; i < desiredNames.Count; i++)
+                {
+                    ushort vk;
+                    if (TryResolveKey(desiredNames[i], out vk))
+                    {
+                        desired.Add(vk);
+                    }
+                }
+            }
+
+            List<INPUT> inputs = new List<INPUT>();
+            List<ushort> toRelease = new List<ushort>();
+            foreach (ushort k in heldKeys)
+            {
+                if (!desired.Contains(k))
+                {
+                    inputs.Add(CreateVkInput(k, true));
+                    toRelease.Add(k);
+                }
+            }
+            for (int i = 0; i < toRelease.Count; i++) heldKeys.Remove(toRelease[i]);
+
+            foreach (ushort k in desired)
+            {
+                if (!heldKeys.Contains(k))
+                {
+                    inputs.Add(CreateVkInput(k, false));
+                    heldKeys.Add(k);
+                }
+            }
+
+            if (inputs.Count > 0)
+            {
+                SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+            }
+        }
+
+        public static void ReleaseAllKeys(HashSet<ushort> heldKeys)
+        {
+            if (heldKeys == null || heldKeys.Count == 0) return;
+            List<INPUT> inputs = new List<INPUT>();
+            foreach (ushort k in heldKeys)
+            {
+                inputs.Add(CreateVkInput(k, true));
+            }
+            heldKeys.Clear();
+            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        }
+
         private static void SendMouseFlag(uint flag)
         {
             INPUT[] inputs = new INPUT[1];

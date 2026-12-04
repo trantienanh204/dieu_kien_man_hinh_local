@@ -66,7 +66,12 @@ html, body {
   overflow: hidden;
   touch-action: none;
 }
-#pcCanvas { max-width: 100%; max-height: 100%; object-fit: contain; }
+#pcCanvas {
+  max-width: 100%; max-height: 100%;
+  object-fit: contain;
+  transform-origin: center center;
+  will-change: transform;
+}
 .touch-ripple {
   position: absolute; width: 28px; height: 28px; border-radius: 50%;
   border: 2px solid var(--cyan); background: rgba(0,229,255,0.22);
@@ -171,15 +176,61 @@ html, body {
 .m-btn-danger { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
 
 .bottom-dock {
-  display: grid; grid-template-columns: repeat(6, 1fr);
+  display: flex; overflow-x: auto; gap: 2px;
   background: var(--glass); border-top: 1px solid var(--border);
   padding: 5px 4px env(safe-area-inset-bottom);
 }
 .dock-btn {
+  flex: 1 0 54px;
   display: flex; flex-direction: column; align-items: center; gap: 2px;
   background: transparent; border: none; color: var(--muted);
   font-size: 18px; padding: 5px 2px; border-radius: 10px;
 }
+
+.gp-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 10px 4px; }
+.gp-shoulders { display: flex; gap: 6px; padding: 4px 10px; overflow-x: auto; }
+.gp-shoulders .k-btn { flex: 1 0 auto; font-size: 11px; padding: 7px 9px; }
+.gp-body { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px; align-items: center; min-height: 0; }
+.gp-stick-zone {
+  width: 150px; height: 150px; margin: auto; border-radius: 50%;
+  background: radial-gradient(circle, rgba(0,229,255,0.12), rgba(15,23,42,0.92));
+  border: 2px solid rgba(0,229,255,0.45); position: relative; touch-action: none;
+}
+.gp-stick-knob {
+  width: 58px; height: 58px; border-radius: 50%;
+  background: linear-gradient(135deg, var(--cyan), var(--violet));
+  box-shadow: 0 0 18px rgba(0,229,255,0.55);
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none;
+}
+.gp-right-zone { display: flex; flex-direction: column; gap: 10px; height: 100%; justify-content: center; }
+.gp-aim-pad {
+  flex: 1; min-height: 74px; border-radius: 14px;
+  border: 1px dashed rgba(139,92,246,0.5); background: rgba(139,92,246,0.08);
+  display: grid; place-items: center; font-size: 12px; color: var(--muted); touch-action: none;
+}
+.gp-abxy { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.gp-btn {
+  padding: 12px 6px; border-radius: 12px; border: 1px solid var(--border);
+  background: rgba(255,255,255,0.07); color: var(--text); font-weight: 800; font-size: 14px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+}
+.gp-btn span { font-size: 10px; color: var(--muted); font-weight: 500; }
+.gp-btn.a { border-color: rgba(16,185,129,0.55); }
+.gp-btn.b { border-color: rgba(239,68,68,0.55); }
+.gp-btn.x { border-color: rgba(0,229,255,0.55); }
+.gp-btn.y { border-color: rgba(245,158,11,0.55); }
+.deck-head-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.deck-profile-pills { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 12px; padding-bottom: 4px; }
+.tablet-wrap {
+  flex: 1; margin: 4px 12px 10px; border-radius: 16px;
+  background-color: #070c18;
+  background-image: linear-gradient(rgba(0,229,255,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(0,229,255,0.06) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border: 1px solid rgba(0,229,255,0.4);
+  overflow: hidden; touch-action: none; position: relative;
+}
+#tabletCanvas { width: 100%; height: 100%; display: block; }
+/* dock-btn styles defined above */
 .dock-btn span { font-size: 10px; font-weight: 600; }
 .dock-btn.active { color: var(--cyan); background: rgba(0,229,255,0.1); }
 
@@ -209,3 +260,12 @@ html, body {
   opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 200;
 }
 .m-toast.show { opacity: 1; }
+
+@media (orientation: landscape) and (max-height: 540px) {
+  .hud-top { padding: 3px 10px; font-size: 11px; }
+  .screen-toolbar { padding: 3px 6px; gap: 4px; }
+  .t-btn { padding: 4px 7px; font-size: 10.5px; }
+  .bottom-dock { padding: 2px 4px; }
+  .dock-btn { font-size: 14px; padding: 2px; flex: 1 0 46px; }
+  .dock-btn span { font-size: 9px; }
+}

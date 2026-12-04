@@ -32,9 +32,12 @@
         <div class="metric-pill"><span>FPS</span><strong id="metricFps">0</strong></div>
         <div class="metric-pill"><span>Băng thông</span><strong id="metricBw">0 KB/s</strong></div>
         <div class="metric-pill"><span>Thiết bị</span><strong id="metricClients">0</strong></div>
+        <div class="metric-pill" id="batteryMetricPill" style="display:none;"><span>🔋 Pin ĐT</span><strong id="metricBattery">--%</strong></div>
+        <div class="metric-pill" id="powerTimerPill" style="display:none; cursor:pointer;" title="Bấm để hủy hẹn giờ"><span>⏰</span><strong id="metricPowerTimer">--:--</strong></div>
       </div>
 
       <div class="top-actions">
+        <button class="btn btn-ghost" id="btnPinDesktop" title="Tạo biểu tượng NexLink Studio ngoài màn hình Desktop">📌 Ghim ra Desktop</button>
         <button class="btn btn-ghost" id="btnToggleHttps" title="Bật HTTPS LAN để dùng Camera/Screen Share trên trình duyệt điện thoại">🔒 Bật HTTPS LAN</button>
         <button class="btn btn-primary" id="btnPauseStream">⏸ Tạm dừng Stream</button>
       </div>
@@ -46,6 +49,12 @@
           <div class="card-head">
             <h3>Quét QR kết nối điện thoại</h3>
             <span class="pin-badge" id="pinBadge">PIN: ----</span>
+          </div>
+
+          <div class="preset-row" id="qrModeRow">
+            <button class="chip active" data-qrmode="control">📱 Điều khiển</button>
+            <button class="chip" data-qrmode="view">👁️ Chỉ Xem</button>
+            <button class="chip" data-qrmode="tunnel">🌐 Từ xa 4G</button>
           </div>
 
           <div class="qr-wrap" id="qrContainer"></div>
@@ -66,6 +75,13 @@
               <input type="checkbox" id="chkPinRequired" checked />
               <span>Yêu cầu PIN</span>
             </label>
+          </div>
+
+          <div class="tunnel-bar" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:6px;">
+            <div class="row-gap" style="justify-content:space-between; align-items:center;">
+              <span class="file-sub" id="tunnelStatusLabel">🌐 Tunnel 4G/Internet: Chưa bật</span>
+              <button class="btn btn-sm btn-accent" id="btnTunnelToggle">🌐 Bật Tunnel 4G</button>
+            </div>
           </div>
         </section>
 
@@ -113,11 +129,23 @@
               </select>
             </div>
           </div>
+
+          <div class="power-toggles">
+            <label class="switch-label">
+              <input type="checkbox" id="chkKeepAwake" />
+              <span>☀ Giữ màn hình PC luôn sáng</span>
+            </label>
+            <label class="switch-label">
+              <input type="checkbox" id="chkProximityLock" />
+              <span>🔐 Tự khóa PC khi ĐT rời đi (15s)</span>
+            </label>
+          </div>
         </section>
 
         <section class="card glass">
           <div class="card-head">
             <h3>Thiết bị đang kết nối</h3>
+            <button class="btn btn-sm btn-ghost" id="btnPanicReset" style="color:#fca5a5;" title="Ngắt toàn bộ điện thoại đang nối &amp; tạo PIN mới ngay lập tức">🚨 Đá hết</button>
           </div>
           <div id="clientsList" class="clients-list">
             <div class="empty-hint">Chưa có điện thoại kết nối. Quét QR ở trên để bắt đầu!</div>
@@ -127,10 +155,13 @@
 
       <section class="stage-area">
         <nav class="tabs glass">
-          <button class="tab-btn active" data-tab="mirror">📱 Điều khiển &amp; Chiếu ĐT</button>
-          <button class="tab-btn" data-tab="files">📂 AirDrop File Hub</button>
-          <button class="tab-btn" data-tab="clipboard">📋 Universal Clipboard</button>
-          <button class="tab-btn" data-tab="adb">🔌 Cài đặt ADB / scrcpy</button>
+          <button class="tab-btn active" data-tab="mirror">📱 Điều khiển ĐT</button>
+          <button class="tab-btn" data-tab="ai">🧠 OCR &amp; AI</button>
+          <button class="tab-btn" data-tab="deck">🎛️ Stream Deck</button>
+          <button class="tab-btn" data-tab="notifs">🔔 Thông báo</button>
+          <button class="tab-btn" data-tab="files">📂 Files</button>
+          <button class="tab-btn" data-tab="clipboard">📋 Clip</button>
+          <button class="tab-btn" data-tab="adb">🔌 ADB</button>
         </nav>
 
         <div class="tab-panel active glass" id="tab-mirror">
@@ -142,6 +173,13 @@
               </select>
               <button class="btn btn-sm btn-primary" id="btnStageLaunchScrcpy" style="display:none;">🚀 Mở cửa sổ 60fps (scrcpy)</button>
               <button class="btn btn-sm btn-accent" id="btnStageWebStream" style="display:none;">📺 Chiếu &amp; Chạm tại đây</button>
+              <button class="btn btn-sm btn-ghost" id="btnStageDisconnectAdb" style="display:none;" title="Dừng chiếu/điều khiển và ngắt ADB để đổi máy khác">⏹ Thoát ĐT này</button>
+              <button class="btn btn-sm btn-ghost" id="btnToggleWirelessPanel" style="display:none;" title="Hiện khung kết nối thêm hoặc đổi điện thoại khác">➕ Máy khác</button>
+              <button class="btn btn-sm btn-ghost" id="btnEdgeSwitch" title="Kéo chuột chạm mép màn hình Laptop để nhảy sang điều khiển ĐT">🖱️ Xuyên mép: Tắt</button>
+              <select id="edgeSideSelect" class="input input-compact" style="width:auto;" title="Mép màn hình chuyển sang ĐT">
+                <option value="right">Mép Phải →</option>
+                <option value="left">← Mép Trái</option>
+              </select>
               <button class="btn btn-sm btn-primary" id="btnStageInstallAdb" style="display:none;">⬇ Tải &amp; Cài ADB + scrcpy tự động</button>
             </div>
             <div class="ctrl-progress" id="adbInstallProgressText"></div>
@@ -167,6 +205,7 @@
                 <button class="btn btn-sm btn-primary" id="btnStageConnect">⚡ Kết nối</button>
                 <button class="btn btn-sm btn-ghost" id="btnStageRefreshAdb">↻ Quét lại</button>
               </div>
+              <div class="adb-feedback" id="adbFeedbackBanner" style="display:none;"></div>
             </div>
           </div>
 
@@ -176,6 +215,7 @@
               <span id="phoneMirrorLabel">Đang chờ luồng hình từ điện thoại...</span>
             </div>
             <div class="stage-actions">
+              <button class="btn btn-sm btn-ghost" id="btnCopyObsStream" title="Copy URL MJPEG để đưa Camera điện thoại vào OBS Virtual Camera (dùng cho Zoom/Meet/Zalo)">📹 Link OBS Cam</button>
               <button class="btn btn-sm btn-ghost" id="btnMirrorFlip">⇄ Lật gương</button>
               <button class="btn btn-sm btn-ghost" id="btnMirrorRotate">↻ Xoay 90°</button>
               <button class="btn btn-sm btn-accent" id="btnMirrorSnapshot">📸 Chụp ảnh lưu PC</button>
@@ -185,6 +225,7 @@
 
           <div class="mirror-viewport" id="mirrorViewport">
             <canvas id="phoneMirrorCanvas"></canvas>
+            <div class="edge-cursor" id="edgeVirtualCursor" style="display:none;"></div>
             <div class="desk-ripple" id="deskRipple"></div>
             <div class="mirror-empty" id="mirrorEmptyOverlay">
               <div class="pulse-ring">📱</div>
@@ -297,6 +338,131 @@
               <strong>Hướng dẫn nhanh chế độ Native Android 60fps:</strong>
               <p>1. Nếu chưa có <code>adb.exe</code> và <code>scrcpy.exe</code>, hãy tải bản portable scrcpy (có sẵn adb) và giải nén vào thư mục <code>tools/</code> cạnh <code>NexLink.exe</code>.</p>
               <p>2. Bật <em>USB Debugging</em> trên Android, cắm cáp USB rồi bấm <strong>Launch Native Mirror</strong> — hoặc bấm <strong>Bật ADB Wi-Fi</strong> để rút cáp dùng không dây!</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-deck">
+          <div class="deck-studio">
+            <div class="col-head">
+              <div>
+                <h4>🎛️ Stream Deck Thông Minh (Tự đổi bộ nút theo App đang mở)</h4>
+                <div class="file-sub" id="activeWindowBadge">Đang theo dõi cửa sổ Windows...</div>
+              </div>
+              <button class="btn btn-sm btn-ghost" id="btnDeckReset">↺ Khôi phục mặc định</button>
+            </div>
+
+            <div class="deck-profile-bar" id="deckProfileBar">
+              <button class="chip active" data-dprof="Default">🏠 Default</button>
+              <button class="chip" data-dprof="Browser">🌐 Browser</button>
+              <button class="chip" data-dprof="Dev">💻 Dev</button>
+              <button class="chip" data-dprof="Media">🎵 Media</button>
+              <button class="chip" data-dprof="Office">📝 Office</button>
+            </div>
+
+            <div class="deck-preview-grid" id="deckPreviewGrid"></div>
+
+            <div class="deck-form glass-sub">
+              <strong>➕ Thêm nút mới vào Profile đang chọn</strong>
+              <div class="deck-form-row">
+                <input type="text" id="deckNewIcon" class="input input-compact" style="max-width:65px; text-align:center;" value="⚡" placeholder="Icon" />
+                <input type="text" id="deckNewLabel" class="input input-compact" placeholder="Tên nút (vd: Mở YouTube)" />
+                <select id="deckNewType" class="input input-compact" style="max-width:145px;">
+                  <option value="combo">Tổ hợp phím (Combo)</option>
+                  <option value="url">Mở Link Web (URL)</option>
+                  <option value="app">Mở Ứng dụng (.exe)</option>
+                  <option value="text">Gõ đoạn văn bản</option>
+                  <option value="macro">Macro hệ thống</option>
+                </select>
+                <input type="text" id="deckNewValue" class="input input-compact mono" placeholder="VD: CTRL+SHIFT+T hoặc https://..." />
+                <select id="deckNewAccent" class="input input-compact" style="max-width:110px;">
+                  <option value="cyan">Cyan</option>
+                  <option value="violet">Violet</option>
+                  <option value="">Mặc định</option>
+                  <option value="danger">Đỏ</option>
+                </select>
+                <button class="btn btn-sm btn-primary" id="btnDeckAdd">Lưu nút</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-notifs">
+          <div class="notifs-studio">
+            <div class="col-head">
+              <h4>🔔 Thông báo ĐT &amp; 🛡️ Bảo mật / Hẹn giờ nguồn</h4>
+              <div class="row-gap">
+                <span class="pin-badge" id="notifBatteryBadge">Pin: Chưa kết nối ADB</span>
+                <button class="btn btn-sm btn-primary" id="btnNotifOpenPhone">🚀 Mở ĐT xem ngay</button>
+              </div>
+            </div>
+
+            <div class="glass-sub">
+              <div class="row-gap" style="flex-wrap:wrap; align-items:center; justify-content:space-between;">
+                <strong>🛏️ Hẹn giờ nguồn &amp; Màn hình Laptop:</strong>
+                <div class="row-gap" style="flex-wrap:wrap;">
+                  <button class="btn btn-sm btn-ghost" data-pwr="monitor_off" data-mins="0">🌙 Tắt MH ngay</button>
+                  <button class="btn btn-sm btn-ghost" data-pwr="sleep" data-mins="15">💤 Sleep 15p</button>
+                  <button class="btn btn-sm btn-ghost" data-pwr="sleep" data-mins="30">💤 Sleep 30p</button>
+                  <button class="btn btn-sm btn-ghost" data-pwr="sleep" data-mins="60">💤 Sleep 60p</button>
+                  <button class="btn btn-sm btn-ghost" id="btnCancelPowerTimer" style="display:none; color:#fca5a5;">✕ Hủy hẹn giờ</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="files-grid" style="min-height:0; flex:1;">
+              <div class="file-col">
+                <div class="col-head"><h4>📱 Thông báo từ Android</h4></div>
+                <div id="notifsList" class="notifs-list">
+                  <div class="empty-hint">Kết nối Android ADB để nhận thông báo Zalo, Messenger, SMS...</div>
+                </div>
+              </div>
+              <div class="file-col">
+                <div class="col-head"><h4>🛡️ Nhật ký bảo mật &amp; Kết nối</h4></div>
+                <div id="auditLogList" class="notifs-list">
+                  <div class="empty-hint">Chưa có sự kiện nào.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-ai">
+          <div class="ai-studio">
+            <div class="col-head">
+              <h4>🧠 Tách chữ Offline (Windows OCR) &amp; Trợ lý AI (Ollama)</h4>
+              <div class="row-gap">
+                <button class="btn btn-sm btn-primary" id="btnOcrLaptop">📷 Quét chữ Laptop</button>
+                <button class="btn btn-sm btn-accent" id="btnOcrPhone">📱 Quét chữ ĐT</button>
+              </div>
+            </div>
+
+            <div class="ocr-box">
+              <div class="label-between" style="margin-bottom:6px;">
+                <span class="file-sub">Văn bản tách được (tự động đẩy vào Clipboard 2 chiều):</span>
+                <button class="btn btn-sm btn-ghost" id="btnOcrCopy">📋 Copy</button>
+              </div>
+              <textarea id="ocrResultText" class="clip-textarea" style="height:120px;" placeholder="Bấm 'Quét chữ Laptop' hoặc 'Quét chữ ĐT' để trích xuất văn bản từ hình ảnh/video ngay lập tức..."></textarea>
+            </div>
+
+            <div class="glass-sub" style="flex:1; min-height:0;">
+              <div class="col-head" style="margin-bottom:4px;">
+                <strong>🤖 Xử lý nhanh bằng Ollama AI (nội bộ)</strong>
+                <div class="row-gap">
+                  <select id="aiModelSelect" class="input input-compact" style="min-width:160px;"></select>
+                  <button class="btn btn-sm btn-ghost" id="btnAiRefresh">↻</button>
+                </div>
+              </div>
+              <div class="row-gap" style="flex-wrap:wrap;">
+                <button class="btn btn-sm btn-ghost" data-aiprompt="Dịch đoạn văn bản sau sang tiếng Việt tự nhiên, giữ nguyên thuật ngữ kỹ thuật quan trọng:">🇻🇳 Dịch Tiếng Việt</button>
+                <button class="btn btn-sm btn-ghost" data-aiprompt="Tóm tắt ngắn gọn các ý chính bằng tiếng Việt:">📝 Tóm tắt</button>
+                <button class="btn btn-sm btn-ghost" data-aiprompt="Giải thích đoạn code hoặc thông báo lỗi sau bằng tiếng Việt và gợi ý cách sửa:">🐞 Giải thích Code/Lỗi</button>
+              </div>
+              <div class="url-box" style="margin:4px 0 0;">
+                <input type="text" id="aiPromptInput" class="input input-compact" placeholder="Hoặc nhập câu hỏi/yêu cầu riêng cho AI về đoạn chữ ở trên..." />
+                <button class="btn btn-sm btn-primary" id="btnAiAsk">🚀 Hỏi AI</button>
+              </div>
+              <textarea id="aiAnswerText" class="clip-textarea" style="flex:1; min-height:110px;" readonly placeholder="Kết quả từ Ollama AI sẽ hiển thị tại đây..."></textarea>
             </div>
           </div>
         </div>
