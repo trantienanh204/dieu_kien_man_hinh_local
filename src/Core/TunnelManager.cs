@@ -15,11 +15,15 @@ namespace NexLink.Core
     public class TunnelManager : IDisposable
     {
         private readonly string _baseDir;
+        private readonly object _lock = new object();
         private Process _proc;
+        private int _sessionSeq = 0;
         private volatile bool _running = false;
         private volatile bool _installing = false;
+        private volatile bool _hasError = false;
         private string _publicUrl = "";
         private string _statusMessage = "";
+        private string _lastErrorLine = "";
 
         public TunnelManager(string baseDir)
         {
@@ -28,6 +32,7 @@ namespace NexLink.Core
 
         public bool Running { get { return _running && _proc != null && !_proc.HasExited; } }
         public bool Installing { get { return _installing; } }
+        public bool HasError { get { return _hasError; } }
         public string PublicUrl { get { return _publicUrl; } }
         public string StatusMessage { get { return _statusMessage; } }
 
@@ -94,14 +99,24 @@ namespace NexLink.Core
             string exe = FindCloudflared();
             if (string.IsNullOrEmpty(exe))
             {
+                _hasError = true;
                 _statusMessage = "Chưa có cloudflared.exe. Hãy bấm Tải cloudflared tự động.";
                 return false;
             }
             StopTunnel();
 
-            _publicUrl = "";
-            _statusMessage = "Đang khởi tạo đường hầm Cloudflare...";
-            _running = true;
+            int sessionId;
+            Process startedProc;
+            lock (_lock)
+            {
+                _sessionSeq++;
+                sessionId = _sessionSeq;
+                _publicUrl = "";
+                _lastErrorLine = "";
+                _hasError = false;
+                _statusMessage = "Đang khởi tạo đường hầm Cloudflare...";
+                _running = true;
+            }
 
             try
             {
@@ -113,14 +128,18 @@ namespace NexLink.Core
                 psi.RedirectStandardError = true;
                 psi.CreateNoWindow = true;
 
-                _proc = Process.Start(psi);
+                startedProc = Process.Start(psi);
+                lock (_lock)
+                {
+                    _proc = startedProc;
+                }
                 if (onUpdate != null) onUpdate(true, "", _statusMessage);
 
-                Thread errReader = new Thread(delegate() { ReadStream(_proc.StandardError, onUpdate); });
+                Thread errReader = new Thread(delegate() { ReadStream(startedProc, startedProc.StandardError, sessionId, true, onUpdate); });
                 errReader.IsBackground = true;
                 errReader.Start();
 
-                Thread outReader = new Thread(delegate() { ReadStream(_proc.StandardOutput, onUpdate); });
+                Thread outReader = new Thread(delegate() { ReadStream(startedProc, startedProc.StandardOutput, sessionId, false, onUpdate); });
                 outReader.IsBackground = true;
                 outReader.Start();
                 return true;
@@ -128,12 +147,13 @@ namespace NexLink.Core
             catch (Exception ex)
             {
                 _running = false;
+                _hasError = true;
                 _statusMessage = "Không mở được tunnel: " + ex.Message;
                 return false;
             }
         }
 
-        private void ReadStream(StreamReader sr, TunnelStatusCallback onUpdate)
+        private void ReadStream(Process proc, StreamReader sr, int sessionId, bool isStdErr, TunnelStatusCallback onUpdate)
         {
             try
             {
@@ -143,13 +163,94 @@ namespace NexLink.Core
                     string found = ExtractTryCloudflareUrl(line);
                     if (!string.IsNullOrEmpty(found))
                     {
-                        _publicUrl = found;
-                        _statusMessage = "Tunnel sẵn sàng: " + found;
-                        if (onUpdate != null) onUpdate(true, _publicUrl, _statusMessage);
+                        bool notifyUrl = false;
+                        lock (_lock)
+                        {
+                            if (_sessionSeq == sessionId && _running)
+                            {
+                                _publicUrl = found;
+                                _hasError = false;
+                                _statusMessage = "Tunnel sẵn sàng: " + found;
+                                notifyUrl = true;
+                            }
+                        }
+                        if (notifyUrl && onUpdate != null) onUpdate(true, found, _statusMessage);
+                        continue;
+                    }
+
+                    string trimmed = line.Trim();
+                    if (!string.IsNullOrEmpty(trimmed) && IsPotentialErrorLine(trimmed))
+                    {
+                        lock (_lock)
+                        {
+                            if (_sessionSeq == sessionId)
+                            {
+                                _lastErrorLine = trimmed;
+                            }
+                        }
                     }
                 }
             }
             catch { }
+
+            if (!isStdErr) return;
+
+            try { proc.WaitForExit(1500); } catch { }
+
+            bool notifyClosed = false;
+            string closedMsg = "";
+            lock (_lock)
+            {
+                if (_sessionSeq == sessionId && _running)
+                {
+                    _running = false;
+                    if (string.IsNullOrEmpty(_publicUrl))
+                    {
+                        _hasError = true;
+                        int exitCode = -1;
+                        try { if (proc.HasExited) exitCode = proc.ExitCode; } catch { }
+                        _statusMessage = ClassifyTunnelError(_lastErrorLine, exitCode);
+                        closedMsg = _statusMessage;
+                        notifyClosed = true;
+                    }
+                    else
+                    {
+                        _hasError = false;
+                        _statusMessage = "Tunnel đã ngắt kết nối.";
+                        closedMsg = _statusMessage;
+                        notifyClosed = true;
+                    }
+                }
+            }
+            if (notifyClosed && onUpdate != null) onUpdate(false, "", closedMsg);
+        }
+
+        private static bool IsPotentialErrorLine(string line)
+        {
+            if (line.IndexOf("Doing so, without a Cloudflare account", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            return line.IndexOf("429", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("Tunnelstore", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("ERR ", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("unable", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static string ClassifyTunnelError(string errLine, int exitCode)
+        {
+            string s = (errLine ?? "").Trim();
+            if (s.IndexOf("429", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("Tunnelstore", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "Cloudflare giới hạn tạo mới (429). Chờ vài phút rồi thử lại, hoặc chọn Radmin VPN / Tailscale.";
+            }
+            if (!string.IsNullOrEmpty(s))
+            {
+                if (s.Length > 140) s = s.Substring(0, 140);
+                return "Lỗi cloudflared: " + s;
+            }
+            return "cloudflared đã tự tắt (mã " + exitCode + ").";
         }
 
         public static string ExtractTryCloudflareUrl(string text)
@@ -161,15 +262,23 @@ namespace NexLink.Core
 
         public void StopTunnel()
         {
-            _running = false;
-            _publicUrl = "";
+            Process toKill;
+            lock (_lock)
+            {
+                _sessionSeq++;
+                _running = false;
+                _hasError = false;
+                _publicUrl = "";
+                _lastErrorLine = "";
+                toKill = _proc;
+                _proc = null;
+                _statusMessage = "Tunnel đã tắt.";
+            }
             try
             {
-                if (_proc != null && !_proc.HasExited) _proc.Kill();
+                if (toKill != null && !toKill.HasExited) toKill.Kill();
             }
             catch { }
-            _proc = null;
-            _statusMessage = "Tunnel đã tắt.";
         }
 
         public void Dispose()

@@ -288,13 +288,16 @@
     var size = mat.size;
     for (var k = 0; k < 15; k++) {
       var val = ((bits >> k) & 1) !== 0;
-      if (k < 6) mat.modules[8][k] = val;
-      else if (k < 8) mat.modules[8][k + 1] = val;
-      else mat.modules[8][size - 15 + k] = val;
+      // Copy 1 (top-left finder: down col 8 from row 0..8, then left row 8 from col 7..0)
+      if (k < 6) mat.modules[k][8] = val;
+      else if (k === 6) mat.modules[7][8] = val;
+      else if (k === 7) mat.modules[8][8] = val;
+      else if (k === 8) mat.modules[8][7] = val;
+      else mat.modules[8][14 - k] = val;
 
-      if (k < 8) mat.modules[size - 1 - k][8] = val;
-      else if (k < 9) mat.modules[15 - k][8] = val;
-      else mat.modules[14 - k][8] = val;
+      // Copy 2 (top-right row 8 col size-1..size-8; bottom-left col 8 row size-7..size-1)
+      if (k < 8) mat.modules[8][size - 1 - k] = val;
+      else mat.modules[size - 15 + k][8] = val;
     }
     mat.modules[size - 8][8] = true;
   }
@@ -317,16 +320,20 @@
   function penaltyScore(mat) {
     var size = mat.size;
     var score = 0;
+    var darkCount = 0;
     for (var r = 0; r < size; r++) {
       var runColor = mat.modules[r][0];
       var runLen = 1;
+      if (runColor) darkCount++;
       for (var c = 1; c < size; c++) {
-        if (mat.modules[r][c] === runColor) {
+        var v = mat.modules[r][c];
+        if (v) darkCount++;
+        if (v === runColor) {
           runLen++;
           if (runLen === 5) score += 3;
           else if (runLen > 5) score += 1;
         } else {
-          runColor = mat.modules[r][c];
+          runColor = v;
           runLen = 1;
         }
       }
@@ -345,6 +352,16 @@
         }
       }
     }
+    for (var r3 = 0; r3 < size - 1; r3++) {
+      for (var c3 = 0; c3 < size - 1; c3++) {
+        var b = mat.modules[r3][c3];
+        if (b === mat.modules[r3][c3 + 1] && b === mat.modules[r3 + 1][c3] && b === mat.modules[r3 + 1][c3 + 1]) {
+          score += 3;
+        }
+      }
+    }
+    var ratio = Math.abs((darkCount * 100) / (size * size) - 50);
+    score += Math.floor(ratio / 5) * 10;
     return score;
   }
 
@@ -376,15 +393,21 @@
   function renderQrSvg(text, sizePx) {
     var mat = generateQrMatrix(text);
     var n = mat.size;
-    var quiet = 3;
+    var quiet = 4;
     var total = n + quiet * 2;
     var px = sizePx || 220;
     var paths = [];
     for (var r = 0; r < n; r++) {
-      for (var c = 0; c < n; c++) {
-        if (mat.modules[r][c]) {
-          paths.push("M" + (c + quiet) + "," + (r + quiet) + "h1v1h-1z");
+      var c = 0;
+      while (c < n) {
+        if (!mat.modules[r][c]) {
+          c++;
+          continue;
         }
+        var run = 1;
+        while (c + run < n && mat.modules[r][c + run]) run++;
+        paths.push("M" + (c + quiet) + "," + (r + quiet) + "h" + run + "v1h-" + run + "z");
+        c += run;
       }
     }
     return (
@@ -397,16 +420,71 @@
       '" height="' +
       px +
       '" shape-rendering="crispEdges">' +
-      '<rect width="100%" height="100%" fill="#ffffff" rx="2"/>' +
+      '<rect width="100%" height="100%" fill="#ffffff"/>' +
       '<path d="' +
       paths.join("") +
-      '" fill="#070B14"/>' +
+      '" fill="#000000"/>' +
       "</svg>"
     );
   }
 
+  function renderQrDataUrl(text, targetPx) {
+    var mat = generateQrMatrix(text);
+    var n = mat.size;
+    var quiet = 4;
+    var total = n + quiet * 2;
+    var desired = targetPx || 240;
+    var modPx = Math.max(4, Math.round(desired / total));
+    var px = total * modPx;
+    if (typeof document !== "undefined") {
+      var canvas = document.createElement("canvas");
+      canvas.width = px;
+      canvas.height = px;
+      var ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, px, px);
+        ctx.fillStyle = "#000000";
+        for (var r = 0; r < n; r++) {
+          var c = 0;
+          while (c < n) {
+            if (!mat.modules[r][c]) {
+              c++;
+              continue;
+            }
+            var run = 1;
+            while (c + run < n && mat.modules[r][c + run]) run++;
+            ctx.fillRect((c + quiet) * modPx, (r + quiet) * modPx, run * modPx, modPx);
+            c += run;
+          }
+        }
+        return { dataUrl: canvas.toDataURL("image/png"), px: px };
+      }
+    }
+    return null;
+  }
+
+  function renderQrInto(container, text, targetPx) {
+    if (!container) return;
+    var res = renderQrDataUrl(text, targetPx);
+    if (res && res.dataUrl) {
+      container.innerHTML = "";
+      var img = document.createElement("img");
+      img.src = res.dataUrl;
+      img.alt = "QR Pairing Code";
+      img.className = "qr-img";
+      img.width = res.px;
+      img.height = res.px;
+      container.appendChild(img);
+      return;
+    }
+    container.innerHTML = renderQrSvg(text, targetPx || 220);
+  }
+
   global.NexQR = {
     generateMatrix: generateQrMatrix,
-    renderSvg: renderQrSvg
+    renderSvg: renderQrSvg,
+    renderDataUrl: renderQrDataUrl,
+    renderInto: renderQrInto
   };
 })(window);

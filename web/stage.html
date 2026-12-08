@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NexLink Studio — Clean Program Stage</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #060911; color: #e2e8f0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      user-select: none;
+    }
+    .stage-root {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+      background: #060911; overflow: hidden;
+    }
+    #pcLayer {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      transition: opacity 180ms ease;
+    }
+    #pcCanvas {
+      max-width: 100%; max-height: 100%;
+      width: auto; height: auto;
+      object-fit: contain;
+      display: block;
+    }
+    .pc-wait {
+      position: absolute; inset: 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+      color: #94a3b8; font-size: 16px; pointer-events: none;
+    }
+    .cam-stage {
+      position: absolute;
+      right: 22px; bottom: 22px;
+      width: min(26vw, 360px); aspect-ratio: 16 / 9;
+      background: #0d1322;
+      border: 2px solid rgba(56, 189, 248, 0.7);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+      display: flex; align-items: center; justify-content: center;
+      transition: all 200ms ease;
+      z-index: 10;
+    }
+    .cam-stage.full {
+      right: 0; bottom: 0; left: 0; top: 0;
+      width: 100vw; height: 100vh; aspect-ratio: auto;
+      border: none; border-radius: 0; box-shadow: none;
+    }
+    .cam-stage.hidden { display: none !important; }
+    #pcLayer.hidden { display: none !important; }
+    #camCanvas {
+      width: 100%; height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .cam-stage.full #camCanvas { object-fit: contain; }
+    .cam-offline {
+      position: absolute; inset: 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 6px; padding: 14px; text-align: center;
+      background: linear-gradient(145deg, #0f172a, #111827);
+      color: #f8fafc;
+    }
+    .cam-offline-icon { font-size: 26px; }
+    .cam-offline-title { font-size: 14px; font-weight: 700; color: #fca5a5; }
+    .cam-offline-sub { font-size: 11px; color: #94a3b8; max-width: 240px; line-height: 1.35; }
+    .cam-badge {
+      position: absolute; left: 10px; top: 8px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 11px; font-weight: 600; color: #e2e8f0;
+      pointer-events: none;
+    }
+    .hover-hud {
+      position: fixed; top: 14px; right: 16px; z-index: 30;
+      display: flex; gap: 6px; align-items: center;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 999px; padding: 5px 8px;
+      opacity: 0; pointer-events: none;
+      transition: opacity 220ms ease;
+    }
+    .hover-hud.visible { opacity: 1; pointer-events: auto; }
+    .hud-btn {
+      background: transparent; color: #cbd5e1;
+      border: 1px solid transparent; border-radius: 999px;
+      padding: 4px 10px; font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+    .hud-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+    .hud-btn.active {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: rgba(56, 189, 248, 0.6);
+      color: #7dd3fc;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage-root" id="stageRoot">
+    <div id="pcLayer">
+      <canvas id="pcCanvas"></canvas>
+      <div class="pc-wait" id="pcWait">
+        <div style="font-size:32px;">🖥️</div>
+        <div id="pcWaitText">Đang kết nối luồng hình từ Laptop...</div>
+      </div>
+    </div>
+
+    <div class="cam-stage" id="camStage">
+      <canvas id="camCanvas"></canvas>
+      <div class="cam-badge" id="camBadge">📱 Camera ĐT</div>
+      <div class="cam-offline" id="camOffline">
+        <div class="cam-offline-icon">📷</div>
+        <div class="cam-offline-title" id="camOfflineTitle">Chưa có Camera điện thoại</div>
+        <div class="cam-offline-sub" id="camOfflineSub">Mở chế độ Chiếu trên điện thoại để ghép hình PiP</div>
+      </div>
+    </div>
+
+    <div class="hover-hud" id="hoverHud">
+      <button class="hud-btn" data-mode="screen" id="hudScreen">🖥️ Chỉ MH</button>
+      <button class="hud-btn" data-mode="cam" id="hudCam">📷 Chỉ Cam</button>
+      <button class="hud-btn active" data-mode="both" id="hudBoth">🎬 Cả hai</button>
+      <button class="hud-btn" id="hudFullscreen">⛶</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var pcLayer = document.getElementById("pcLayer");
+      var pcCanvas = document.getElementById("pcCanvas");
+      var pcWait = document.getElementById("pcWait");
+      var camStage = document.getElementById("camStage");
+      var camCanvas = document.getElementById("camCanvas");
+      var camOffline = document.getElementById("camOffline");
+      var camOfflineTitle = document.getElementById("camOfflineTitle");
+      var camOfflineSub = document.getElementById("camOfflineSub");
+      var camBadge = document.getElementById("camBadge");
+      var hoverHud = document.getElementById("hoverHud");
+
+      var pcCtx = null;
+      var camCtx = null;
+      var studioMode = "both"; // screen | cam | both
+      var camOnline = false;
+      var camHadSignal = false;
+      var camEpoch = 0;
+      var camStopped = false;
+      var lastCamAt = 0;
+      var ws = null;
+
+      var decodingPc = false;
+      var pendingPcFull = null;
+      var pendingPcTiles = [];
+      var decodingCam = false;
+      var pendingCamBytes = null;
+      var hudHideTimer = null;
+
+      function applyStudioMode(mode) {
+        if (mode !== "screen" && mode !== "cam" && mode !== "both") mode = "both";
+        studioMode = mode;
+        pcLayer.classList.toggle("hidden", mode === "cam");
+        camStage.classList.toggle("hidden", mode === "screen");
+        camStage.classList.toggle("full", mode === "cam");
+        ["hudScreen", "hudCam", "hudBoth"].forEach(function (id) {
+          var b = document.getElementById(id);
+          if (b) b.classList.toggle("active", b.getAttribute("data-mode") === mode);
+        });
+      }
+
+      function clearCamFrame(reasonTitle, reasonSub) {
+        camEpoch++;
+        camStopped = true;
+        pendingCamBytes = null;
+        camOnline = false;
+        if (camCanvas.width > 0 && camCanvas.height > 0) {
+          var ctx = camCtx || camCanvas.getContext("2d");
+          ctx.clearRect(0, 0, camCanvas.width, camCanvas.height);
+        }
+        camOfflineTitle.textContent = reasonTitle;
+        camOfflineSub.textContent = reasonSub;
+        camOffline.style.display = "flex";
+        camBadge.style.display = "none";
+      }
+
+      function decodeBlob(bytes, cb) {
+        var blob = new Blob([bytes], { type: "image/jpeg" });
+        if (typeof createImageBitmap === "function") {
+          createImageBitmap(blob).then(cb, function () { cb(null); });
+          return;
+        }
+        var url = URL.createObjectURL(blob);
+        var img = new Image();
+        img.onload = function () { URL.revokeObjectURL(url); cb(img); };
+        img.onerror = function () { URL.revokeObjectURL(url); cb(null); };
+        img.src = url;
+      }
+
+      function pumpPc() {
+        if (decodingPc) return;
+        if (pendingPcFull) {
+          var b = pendingPcFull; pendingPcFull = null; decodingPc = true;
+          decodeBlob(b, function (bmp) {
+            decodingPc = false;
+            if (bmp) {
+              var w = bmp.width, h = bmp.height;
+              if (pcCanvas.width !== w || pcCanvas.height !== h) { pcCanvas.width = w; pcCanvas.height = h; pcCtx = null; }
+              pcCtx = pcCtx || pcCanvas.getContext("2d", { alpha: false }) || pcCanvas.getContext("2d");
+              pcCtx.drawImage(bmp, 0, 0);
+              if (bmp.close) { try { bmp.close(); } catch (e) {} }
+              pcWait.style.display = "none";
+            }
+            pumpPc();
+          });
+          return;
+        }
+        if (pendingPcTiles.length > 0) {
+          var t = pendingPcTiles.shift(); decodingPc = true;
+          decodeBlob(t.bytes, function (bmp) {
+            decodingPc = false;
+            if (bmp) {
+              var tw = t.fullW || bmp.width, th = t.fullH || bmp.height;
+              if (pcCanvas.width !== tw || pcCanvas.height !== th) { pcCanvas.width = tw; pcCanvas.height = th; pcCtx = null; }
+              pcCtx = pcCtx || pcCanvas.getContext("2d", { alpha: false }) || pcCanvas.getContext("2d");
+              pcCtx.drawImage(bmp, t.tx, t.ty, t.tw, t.th);
+              if (bmp.close) { try { bmp.close(); } catch (e) {} }
+              pcWait.style.display = "none";
+            }
+            pumpPc();
+          });
+        }
+      }
+
+      function pumpCam() {
+        if (decodingCam || camStopped || !pendingCamBytes) return;
+        var myEpoch = camEpoch;
+        var b = pendingCamBytes; pendingCamBytes = null; decodingCam = true;
+        decodeBlob(b, function (bmp) {
+          decodingCam = false;
+          if (myEpoch !== camEpoch || camStopped) {
+            if (bmp && bmp.close) { try { bmp.close(); } catch (e) {} }
+            pumpCam();
+            return;
+          }
+          if (bmp) {
+            if (camCanvas.width !== bmp.width || camCanvas.height !== bmp.height) {
+              camCanvas.width = bmp.width; camCanvas.height = bmp.height; camCtx = null;
+            }
+            camCtx = camCtx || camCanvas.getContext("2d", { alpha: false }) || camCanvas.getContext("2d");
+            camCtx.drawImage(bmp, 0, 0);
+            if (bmp.close) { try { bmp.close(); } catch (e) {} }
+            camOnline = true;
+            camHadSignal = true;
+            lastCamAt = performance.now();
+            camOffline.style.display = "none";
+            camBadge.style.display = "block";
+          }
+          pumpCam();
+        });
+      }
+
+      setInterval(function () {
+        if (camOnline && (performance.now() - lastCamAt > 3000)) {
+          clearCamFrame("Camera mất kết nối", "Đã ngắt kết nối Wi-Fi — màn hình Laptop vẫn đang phát.");
+        }
+      }, 600);
+
+      function connect() {
+        var proto = location.protocol === "https:" ? "wss://" : "ws://";
+        ws = new WebSocket(proto + location.host + "/ws?role=stage&device=StageOutput");
+        ws.binaryType = "arraybuffer";
+        ws.onclose = function () { setTimeout(connect, 1400); };
+        ws.onmessage = function (ev) {
+          if (typeof ev.data === "string") {
+            var msg = JSON.parse(ev.data);
+            if (msg.type === "welcome" && msg.status) {
+              if (msg.status.studioMode) applyStudioMode(msg.status.studioMode);
+              if (!msg.status.camOnline && camHadSignal) {
+                clearCamFrame("Camera mất kết nối", "Mất tín hiệu từ điện thoại — khung hình Laptop vẫn chạy.");
+              }
+            } else if (msg.type === "studio_mode") {
+              applyStudioMode(msg.mode);
+            } else if (msg.type === "phone_mirror_meta") {
+              if (!msg.active) {
+                clearCamFrame("Camera mất kết nối", "Luồng Camera/ĐT đã dừng.");
+              } else {
+                camStopped = false;
+                camOffline.style.display = "none";
+                camBadge.textContent = msg.source === "screen" ? "📲 Màn hình ĐT" : "📷 Camera ĐT";
+              }
+            }
+            return;
+          }
+          var buf = new Uint8Array(ev.data);
+          if (buf.length > 9 && buf[0] === 0x01) {
+            pendingPcTiles = [];
+            pendingPcFull = buf.subarray(9);
+            pumpPc();
+          } else if (buf.length > 13 && buf[0] === 0x04) {
+            if (pendingPcTiles.length >= 4) {
+              pendingPcTiles.shift();
+              var nowKf = performance.now();
+              if (ws && ws.readyState === 1 && (!window._lastStageKfReq || nowKf - window._lastStageKfReq > 300)) {
+                window._lastStageKfReq = nowKf;
+                ws.send(JSON.stringify({ type: "request_keyframe" }));
+              }
+            }
+            pendingPcTiles.push({
+              fullW: buf[1] | (buf[2] << 8),
+              fullH: buf[3] | (buf[4] << 8),
+              tx: buf[5] | (buf[6] << 8),
+              ty: buf[7] | (buf[8] << 8),
+              tw: buf[9] | (buf[10] << 8),
+              th: buf[11] | (buf[12] << 8),
+              bytes: buf.subarray(13)
+            });
+            pumpPc();
+          } else if (buf.length > 9 && buf[0] === 0x02) {
+            camStopped = false;
+            pendingCamBytes = buf.subarray(9);
+            pumpCam();
+          }
+        };
+      }
+
+      function revealHud() {
+        hoverHud.classList.add("visible");
+        clearTimeout(hudHideTimer);
+        hudHideTimer = setTimeout(function () { hoverHud.classList.remove("visible"); }, 2200);
+      }
+      document.addEventListener("mousemove", revealHud);
+      ["hudScreen", "hudCam", "hudBoth"].forEach(function (id) {
+        var btn = document.getElementById(id);
+        if (!btn) return;
+        btn.onclick = function () {
+          var mode = btn.getAttribute("data-mode");
+          fetch("/api/studio/mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: mode })
+          });
+          applyStudioMode(mode);
+        };
+      });
+      document.getElementById("hudFullscreen").onclick = function () {
+        if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+        else document.exitFullscreen();
+      };
+
+      applyStudioMode("both");
+      connect();
+    })();
+  </script>
+</body>
+</html>

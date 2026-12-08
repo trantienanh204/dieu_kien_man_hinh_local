@@ -194,5 +194,51 @@ namespace NexLink.Core
                 return "";
             }
         }
+
+        public static string PickBestModel(List<string> models, string textSample)
+        {
+            if (models == null || models.Count == 0) return "";
+            string sample = (textSample ?? "");
+            bool looksLikeCode = sample.IndexOf("Exception", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sample.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sample.IndexOf("Traceback", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sample.IndexOf("function", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sample.IndexOf("public ", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 sample.IndexOf("=>", StringComparison.Ordinal) >= 0;
+
+            if (looksLikeCode)
+            {
+                for (int i = 0; i < models.Count; i++)
+                {
+                    if (models[i].IndexOf("coder", StringComparison.OrdinalIgnoreCase) >= 0) return models[i];
+                }
+            }
+            for (int i = 0; i < models.Count; i++)
+            {
+                if (models[i].IndexOf("qwen", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    models[i].IndexOf("coder", StringComparison.OrdinalIgnoreCase) < 0) return models[i];
+            }
+            return models[0];
+        }
+
+        public static string ParseVoiceIntentActions(string spoken, out string err)
+        {
+            err = "";
+            Dictionary<string, object> st = GetOllamaStatus();
+            List<string> models = st["models"] as List<string>;
+            if (models == null || models.Count == 0)
+            {
+                err = "Ollama chưa bật hoặc chưa có model.";
+                return "";
+            }
+            string model = PickBestModel(models, "");
+            string sysPrompt =
+                "Bạn là bộ điều phối lệnh Laptop Windows. Chỉ trả về duy nhất 1 JSON object dạng:\n" +
+                "{\"summary\":\"mô tả ngắn tiếng Việt\",\"openUrl\":\"\",\"powerAction\":\"\",\"powerMinutes\":0,\"keyCombo\":\"\",\"typeText\":\"\"}\n" +
+                "- powerAction chỉ nhận: monitor_off, lock, sleep, shutdown, hoặc chuỗi rỗng.\n" +
+                "- keyCombo chỉ nhận: MEDIA_PLAY_PAUSE, VOLUME_UP, VOLUME_DOWN, VOLUME_MUTE, CTRL+C, CTRL+V, ALT+TAB, WIN+D, WIN+PRINT, ESC, ENTER, hoặc chuỗi rỗng.\n" +
+                "- Nếu yêu cầu mở YouTube/Facebook/Google/Zalo mà không có link cụ thể, điền openUrl tương ứng https://...";
+            return AskOllama(model, sysPrompt, "Câu lệnh người dùng: " + (spoken ?? ""), out err);
+        }
     }
 }

@@ -7,6 +7,9 @@
   var mirrorFlip = false;
   var mirrorRot = 0;
   var lastMirrorBlob = null;
+  var mirrorEpoch = 0;
+  var mirrorFrameSeq = 0;
+  var lastDrawnMirrorSeq = 0;
   var clipHistory = [];
 
   var els = {
@@ -26,6 +29,16 @@
     btnCopyUrl: document.getElementById("btnCopyUrl"),
     btnRotatePin: document.getElementById("btnRotatePin"),
     chkPinRequired: document.getElementById("chkPinRequired"),
+    extendStateBadge: document.getElementById("extendStateBadge"),
+    btnModeMirror: document.getElementById("btnModeMirror"),
+    btnModeExtend: document.getElementById("btnModeExtend"),
+    pinWindowSelect: document.getElementById("pinWindowSelect"),
+    btnRefreshWindows: document.getElementById("btnRefreshWindows"),
+    btnPinSelectedWin: document.getElementById("btnPinSelectedWin"),
+    btnShuttleWin: document.getElementById("btnShuttleWin"),
+    btnRescueWins: document.getElementById("btnRescueWins"),
+    btnStopExtend: document.getElementById("btnStopExtend"),
+    chkFocusWindow: document.getElementById("chkFocusWindow"),
     monitorSelect: document.getElementById("monitorSelect"),
     qualityRange: document.getElementById("qualityRange"),
     qualityVal: document.getElementById("qualityVal"),
@@ -38,6 +51,12 @@
     phoneMirrorLabel: document.getElementById("phoneMirrorLabel"),
     btnMirrorFlip: document.getElementById("btnMirrorFlip"),
     btnMirrorRotate: document.getElementById("btnMirrorRotate"),
+    btnOpenStage: document.getElementById("btnOpenStage"),
+    btnCopyStudioObs: document.getElementById("btnCopyStudioObs"),
+    studioModeSelect: document.getElementById("studioModeSelect"),
+    btnSaveReplay30s: document.getElementById("btnSaveReplay30s"),
+    chkReplayPrivacy: document.getElementById("chkReplayPrivacy"),
+    replayTelemetryPill: document.getElementById("replayTelemetryPill"),
     btnCopyObsStream: document.getElementById("btnCopyObsStream"),
     btnMirrorSnapshot: document.getElementById("btnMirrorSnapshot"),
     btnMirrorFullscreen: document.getElementById("btnMirrorFullscreen"),
@@ -46,6 +65,7 @@
     sharedList: document.getElementById("sharedList"),
     sharedDropzone: document.getElementById("sharedDropzone"),
     sharedFileInput: document.getElementById("sharedFileInput"),
+    sharedUploadStatus: document.getElementById("sharedUploadStatus"),
     btnOpenReceived: document.getElementById("btnOpenReceived"),
     btnOpenShared: document.getElementById("btnOpenShared"),
     clipTextarea: document.getElementById("clipTextarea"),
@@ -62,6 +82,15 @@
     stageAdbDeviceSelect: document.getElementById("stageAdbDeviceSelect"),
     btnStageLaunchScrcpy: document.getElementById("btnStageLaunchScrcpy"),
     btnStageWebStream: document.getElementById("btnStageWebStream"),
+    btnStageUsbReverse: document.getElementById("btnStageUsbReverse"),
+    btnStageEnableTcpip: document.getElementById("btnStageEnableTcpip"),
+    btnToggleMotionCam: document.getElementById("btnToggleMotionCam"),
+    btnVirtualDisplayHelp: document.getElementById("btnVirtualDisplayHelp"),
+    chkAutoPhotoClip: document.getElementById("chkAutoPhotoClip"),
+    teleprompterText: document.getElementById("teleprompterText"),
+    teleprompterSpeed: document.getElementById("teleprompterSpeed"),
+    btnTeleprompterStart: document.getElementById("btnTeleprompterStart"),
+    btnTeleprompterStop: document.getElementById("btnTeleprompterStop"),
     btnStageDisconnectAdb: document.getElementById("btnStageDisconnectAdb"),
     btnToggleWirelessPanel: document.getElementById("btnToggleWirelessPanel"),
     btnStageInstallAdb: document.getElementById("btnStageInstallAdb"),
@@ -118,6 +147,19 @@
     metricPowerTimer: document.getElementById("metricPowerTimer"),
     btnCancelPowerTimer: document.getElementById("btnCancelPowerTimer"),
     auditLogList: document.getElementById("auditLogList"),
+    chkSetStartWithWin: document.getElementById("chkSetStartWithWin"),
+    chkSetSilentTray: document.getElementById("chkSetSilentTray"),
+    chkSetAutoHttps: document.getElementById("chkSetAutoHttps"),
+    numSetHttpPort: document.getElementById("numSetHttpPort"),
+    chkSetKeepFixedPin: document.getElementById("chkSetKeepFixedPin"),
+    txtSetFixedPin: document.getElementById("txtSetFixedPin"),
+    numSetProxDelay: document.getElementById("numSetProxDelay"),
+    chkSetReplayEnabled: document.getElementById("chkSetReplayEnabled"),
+    selSetReplayMb: document.getElementById("selSetReplayMb"),
+    txtSetFilesRoot: document.getElementById("txtSetFilesRoot"),
+    setEffectiveDirs: document.getElementById("setEffectiveDirs"),
+    btnSaveAppSettings: document.getElementById("btnSaveAppSettings"),
+    btnResetAppSettings: document.getElementById("btnResetAppSettings"),
     toastContainer: document.getElementById("toastContainer")
   };
 
@@ -172,6 +214,12 @@
         } else if (msg.type === "telemetry") {
           els.metricFps.textContent = msg.fps || 0;
           els.metricBw.textContent = Math.round((msg.bytesPerSec || 0) / 1024) + " KB/s";
+        } else if (msg.type === "studio_mode") {
+          if (els.studioModeSelect && msg.mode) els.studioModeSelect.value = msg.mode;
+        } else if (msg.type === "replay_saved") {
+          toast(msg.ok ? ("🎬 Đã lưu Replay 30s: " + msg.name + " (" + msg.frames + " frames)") : ("⚠️ Lỗi lưu Replay: " + (msg.error || "Rỗng")));
+        } else if (msg.type === "extended_notice") {
+          if (msg.message) toast(msg.message);
         } else if (msg.type === "clipboard_update") {
           updateClipboardView(msg.text || "", true);
         } else if (msg.type === "files_updated") {
@@ -188,10 +236,17 @@
           if (statusData) statusData.tunnel = msg;
           renderTunnelStatus(msg);
           updateQrAndUrl();
+          if (!msg.running && msg.error && msg.message) {
+            toast("⚠️ " + msg.message);
+          }
         } else if (msg.type === "power_timer") {
           renderPowerTimer(msg);
         } else if (msg.type === "audit_updated") {
           renderAuditLog(msg.entries || []);
+        } else if (msg.type === "instant_photo") {
+          toast("📸 Ảnh mới từ ĐT (" + (msg.name || "") + ")" + (msg.copiedToClipboard ? " — đã sẵn sàng Ctrl+V trên PC!" : ""));
+        } else if (msg.type === "motion_alert") {
+          toast("🚨 PHÁT HIỆN CHUYỂN ĐỘNG CAMERA (" + Math.round((msg.score || 0) * 100) + "%) — đã lưu " + (msg.saved || ""));
         } else if (msg.type === "edge_state") {
           renderEdgeState(msg);
         } else if (msg.type === "proximity_warning") {
@@ -204,6 +259,8 @@
           if (!msg.active) {
             clearPhoneMirrorCanvas("Luồng điện thoại đã dừng");
           } else {
+            mirrorEpoch++;
+            lastDrawnMirrorSeq = 0;
             els.mirrorEmptyOverlay.style.display = "none";
             els.phoneMirrorDot.classList.remove("off");
             els.phoneMirrorLabel.textContent = "Đang nhận " + (msg.source || "Mirror") + " từ điện thoại";
@@ -220,6 +277,8 @@
   }
 
   function clearPhoneMirrorCanvas(labelText) {
+    mirrorEpoch++;
+    lastDrawnMirrorSeq = 0;
     var c = els.phoneMirrorCanvas;
     if (c && c.width > 0 && c.height > 0) {
       c.getContext("2d").clearRect(0, 0, c.width, c.height);
@@ -231,10 +290,18 @@
   }
 
   function renderPhoneMirrorFrame(jpegBytes) {
-    lastMirrorBlob = new Blob([jpegBytes], { type: "image/jpeg" });
-    var url = URL.createObjectURL(lastMirrorBlob);
+    var frameEpoch = mirrorEpoch;
+    var frameSeq = ++mirrorFrameSeq;
+    var blob = new Blob([jpegBytes], { type: "image/jpeg" });
+    var url = URL.createObjectURL(blob);
     var img = new Image();
+    img.onerror = function () {
+      URL.revokeObjectURL(url);
+    };
     img.onload = function () {
+      URL.revokeObjectURL(url);
+      if (frameEpoch !== mirrorEpoch || frameSeq <= lastDrawnMirrorSeq) return;
+      lastDrawnMirrorSeq = frameSeq;
       var c = els.phoneMirrorCanvas;
       if (c.width !== img.width || c.height !== img.height) {
         c.width = img.width;
@@ -242,7 +309,7 @@
       }
       var ctx = c.getContext("2d");
       ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(url);
+      lastMirrorBlob = blob;
       els.mirrorEmptyOverlay.style.display = "none";
       els.phoneMirrorDot.classList.remove("off");
       els.phoneMirrorLabel.textContent = "Live " + img.width + "×" + img.height;
@@ -265,12 +332,34 @@
     }
     if (s.tunnel) renderTunnelStatus(s.tunnel);
     if (s.powerTimer) renderPowerTimer(s.powerTimer);
+    if (els.chkAutoPhotoClip && typeof s.autoPhotoClip === "boolean") els.chkAutoPhotoClip.checked = s.autoPhotoClip;
+    if (els.btnToggleMotionCam) {
+      els.btnToggleMotionCam.textContent = s.motionAlertEnabled ? "🚨 Chống trộm: BẬT" : "🚨 Chống trộm: Tắt";
+      els.btnToggleMotionCam.classList.toggle("btn-accent", !!s.motionAlertEnabled);
+    }
 
+    if (s.studioMode && els.studioModeSelect) els.studioModeSelect.value = s.studioMode;
+    if (s.extended) applyExtendedStatus(s.extended);
+    if (s.appSettings) renderAppSettings(s.appSettings, s.receivedDir, s.sharedDir, s.dataDir);
+    if (s.replay) {
+      if (els.chkReplayPrivacy) els.chkReplayPrivacy.checked = !!s.replay.privacyPaused;
+      if (els.replayTelemetryPill) {
+        var rMb = ((s.replay.bufferedBytes || 0) / 1048576).toFixed(1);
+        els.replayTelemetryPill.textContent = s.replay.privacyPaused
+          ? "🔒 Replay: Riêng tư (đã xóa)"
+          : ("⏪ Đệm: " + rMb + " MB (" + (s.replay.bufferedFrames || 0) + "f)");
+      }
+    }
     if (s.httpsRunning) {
-      els.btnToggleHttps.textContent = "🔒 HTTPS Đang Bật (:" + s.httpsPort + ")";
+      els.btnToggleHttps.textContent = "⏹ Tắt HTTPS (:" + s.httpsPort + ")";
+      els.btnToggleHttps.classList.add("btn-accent");
+    } else {
+      els.btnToggleHttps.textContent = "🔒 Bật HTTPS LAN";
+      els.btnToggleHttps.classList.remove("btn-accent");
     }
 
     var stream = s.stream || {};
+    if (els.chkFocusWindow) els.chkFocusWindow.checked = !!stream.focusWindow;
     els.qualityRange.value = stream.quality || 62;
     els.qualityVal.textContent = (stream.quality || 62) + "%";
     els.maxWidthSelect.value = String(stream.maxWidth || 1280);
@@ -345,11 +434,26 @@
       if (pub) {
         url = pub + "/mobile" + (statusData.pin ? ("?pin=" + encodeURIComponent(statusData.pin)) : "");
         els.pinBadge.textContent = "PIN Từ xa: " + (statusData.pin || "----");
+      } else if (statusData.tunnel && statusData.tunnel.running) {
+        els.mobileUrlInput.value = statusData.tunnel.message || "Đang khởi tạo đường hầm Cloudflare...";
+        els.qrContainer.innerHTML = "<div class='empty-hint' style='padding:20px; color:#070B14;'>⏳ Đang xin link từ xa trycloudflare.com...</div>";
+        return;
+      } else if (statusData.tunnel && statusData.tunnel.error) {
+        var errText = statusData.tunnel.message || "Không mở được Cloudflare Tunnel.";
+        els.mobileUrlInput.value = errText;
+        els.qrContainer.innerHTML = "<div class='empty-hint' style='padding:16px; color:#991B1B; font-size:12px; line-height:1.45;'>⚠️ " + escapeHtml(errText) + "</div>";
+        return;
       } else {
         els.mobileUrlInput.value = "Hãy bấm 'Bật Tunnel 4G' ở dưới để lấy link từ xa";
         els.qrContainer.innerHTML = "<div class='empty-hint' style='padding:20px; color:#070B14;'>Chưa bật Cloudflare Tunnel</div>";
         return;
       }
+    } else if (qrMode === "usb") {
+      var schemeU = statusData.httpsRunning ? "https" : "http";
+      var portU = statusData.httpsRunning ? statusData.httpsPort : statusData.httpPort;
+      var pinU = statusData.pinRequired && statusData.pin ? ("?pin=" + encodeURIComponent(statusData.pin)) : "";
+      url = schemeU + "://127.0.0.1:" + portU + "/mobile" + pinU;
+      els.pinBadge.textContent = "USB 1ms • PIN: " + (statusData.pin || "----");
     } else if (qrMode === "view") {
       var ipV = els.ipSelect.value || "127.0.0.1";
       var schemeV = statusData.httpsRunning ? "https" : "http";
@@ -366,7 +470,18 @@
       els.pinBadge.textContent = statusData.pinRequired ? ("PIN: " + (statusData.pin || "----")) : "PIN: TẮT";
     }
     els.mobileUrlInput.value = url;
-    els.qrContainer.innerHTML = window.NexQR.renderSvg(url, 180);
+    if (window.NexQR.renderInto) {
+      window.NexQR.renderInto(els.qrContainer, url, 240);
+    } else {
+      els.qrContainer.innerHTML = window.NexQR.renderSvg(url, 220);
+    }
+    var modal = document.getElementById("qrModal");
+    if (modal && modal.classList.contains("open")) {
+      var mBox = document.getElementById("qrModalBox");
+      if (window.NexQR.renderInto) window.NexQR.renderInto(mBox, url, 360);
+      var mUrl = document.getElementById("qrModalUrl");
+      if (mUrl) mUrl.textContent = url + "  •  Bấm ra ngoài để đóng";
+    }
   }
 
   function postSettings(patch) {
@@ -408,14 +523,174 @@
     });
   }
 
+  function makeResumeKey(bucket, file) {
+    var raw = bucket + "|" + file.name + "|" + file.size + "|" + (file.lastModified || 0);
+    var h = 2166136261;
+    for (var i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return "nexlink_up_" + (h >>> 0).toString(16);
+  }
+
+  function computeOptionalSha256(file) {
+    if (!window.crypto || !window.crypto.subtle || file.size > 128 * 1024 * 1024) {
+      return Promise.resolve("");
+    }
+    return file.arrayBuffer().then(function (buf) {
+      return window.crypto.subtle.digest("SHA-256", buf);
+    }).then(function (hashBuf) {
+      var arr = new Uint8Array(hashBuf);
+      var hex = "";
+      for (var i = 0; i < arr.length; i++) hex += ("0" + arr[i].toString(16)).slice(-2);
+      return hex;
+    }).catch(function () { return ""; });
+  }
+
+  function uploadFileChunked(bucket, file, onProgress) {
+    var CHUNK = 1048576; // 1 MB
+    var resumeKey = makeResumeKey(bucket, file);
+    var savedId = "";
+    var savedTok = "";
+    try {
+      var stored = JSON.parse(localStorage.getItem(resumeKey) || "null");
+      if (stored && stored.id) { savedId = stored.id; savedTok = stored.token || ""; }
+    } catch (e) {}
+    var id = savedId;
+    var tok = savedTok;
+    var total = file.size;
+
+    return fetch("/api/files/upload/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bucket: bucket, id: savedId, token: savedTok, name: file.name, totalSize: total })
+    }).then(function (r) {
+      return r.json().then(function (res) {
+        if (!r.ok || !res.ok) throw new Error(res.error || ("HTTP " + r.status));
+        id = res.id;
+        tok = res.token || "";
+        if (res.completed) {
+          try { localStorage.removeItem(resumeKey); } catch (e) {}
+          if (onProgress) onProgress(total, total);
+          return { completed: true, name: res.name || file.name };
+        }
+        try { localStorage.setItem(resumeKey, JSON.stringify({ id: id, token: tok })); } catch (e) {}
+        return { completed: false, offset: res.offset || 0 };
+      });
+    }).then(function (initInfo) {
+      if (initInfo && initInfo.completed) {
+        return { ok: true, name: initInfo.name, alreadyCompleted: true };
+      }
+      var offset = (initInfo && initInfo.offset) || 0;
+      var retryCount = 0;
+      var MAX_RETRIES = 3;
+      function nextChunk() {
+        if (onProgress) onProgress(offset, total);
+        if (offset >= total) return Promise.resolve();
+        var curOffset = offset;
+        var end = Math.min(total, curOffset + CHUNK);
+        var slice = file.slice(curOffset, end);
+        return fetch("/api/files/upload/chunk?bucket=" + encodeURIComponent(bucket) + "&id=" + encodeURIComponent(id) + "&offset=" + curOffset, {
+          method: "POST",
+          headers: { "X-Upload-Token": tok },
+          body: slice
+        }).then(function (r) {
+          return r.text().then(function (txt) {
+            var res;
+            try { res = JSON.parse(txt); }
+            catch (parseErr) { return { retryNet: true, err: parseErr }; }
+            if (r.ok && res && res.ok) {
+              retryCount = 0;
+              offset = res.offset;
+              return { retry: false };
+            }
+            if (res && typeof res.offset === "number" && res.offset !== curOffset && retryCount < MAX_RETRIES) {
+              retryCount++;
+              offset = res.offset;
+              return { retry: true };
+            }
+            var e = new Error((res && res.error) || ("Chunk lỗi HTTP " + r.status));
+            e.fatal = (r.status >= 400 && r.status < 500) || r.status === 507;
+            throw e;
+          });
+        }).catch(function (err) {
+          if (err && err.fatal) throw err;
+          return { retryNet: true, err: err };
+        }).then(function (stepRes) {
+          if (stepRes.retry) return nextChunk();
+          if (stepRes.retryNet) {
+            if (retryCount >= MAX_RETRIES) throw (stepRes.err || new Error("Mất kết nối khi gửi tệp"));
+            retryCount++;
+            return fetch("/api/files/upload/status?bucket=" + encodeURIComponent(bucket) + "&id=" + encodeURIComponent(id), {
+              headers: { "X-Upload-Token": tok }
+            })
+              .then(function (sr) { return sr.json(); })
+              .then(function (st) {
+                if (st && st.exists && typeof st.offset === "number") {
+                  if (st.offset > curOffset) retryCount = 0;
+                  offset = st.offset;
+                }
+              }, function () {})
+              .then(function () { return new Promise(function (resolve) { setTimeout(resolve, 700); }); })
+              .then(nextChunk);
+          }
+          return nextChunk();
+        });
+      }
+      return nextChunk().then(function () {
+        return computeOptionalSha256(file);
+      }).then(function (sha256) {
+        var compAttempt = 0;
+        function sendComplete() {
+          return fetch("/api/files/upload/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Upload-Token": tok },
+            body: JSON.stringify({ bucket: bucket, id: id, token: tok, sha256: sha256 })
+          }).then(function (r) {
+            return r.text().then(function (txt) {
+              var res = JSON.parse(txt);
+              if (!r.ok || !res.ok) {
+                var fe = new Error((res && res.error) || ("Hoàn tất lỗi HTTP " + r.status));
+                fe.fatal = (r.status >= 400 && r.status < 500);
+                throw fe;
+              }
+              try { localStorage.removeItem(resumeKey); } catch (e) {}
+              return res;
+            });
+          }).catch(function (err) {
+            if ((!err || !err.fatal) && compAttempt < 2) {
+              compAttempt++;
+              return new Promise(function (resolve) { setTimeout(resolve, 700); }).then(sendComplete);
+            }
+            throw err;
+          });
+        }
+        return sendComplete();
+      });
+    });
+  }
+
   function uploadSharedFiles(fileList) {
-    Array.prototype.forEach.call(fileList, function (file) {
-      fetch("/api/files/upload?bucket=shared&name=" + encodeURIComponent(file.name), {
-        method: "POST",
-        body: file
-      }).then(function () {
-        toast("Đã chia sẻ: " + file.name);
-        refreshFiles();
+    var list = Array.prototype.slice.call(fileList || []);
+    if (!list.length) return;
+    var seq = Promise.resolve();
+    list.forEach(function (file, idx) {
+      seq = seq.then(function () {
+        if (els.sharedUploadStatus) els.sharedUploadStatus.textContent = "⏳ Đang gửi " + file.name + " (0%)...";
+        return uploadFileChunked("shared", file, function (sent, total) {
+          var pct = total > 0 ? Math.round((sent / total) * 100) : 100;
+          if (els.sharedUploadStatus) {
+            els.sharedUploadStatus.textContent = "⏳ [" + (idx + 1) + "/" + list.length + "] " + file.name + ": " + pct + "% (" + formatBytes(sent) + " / " + formatBytes(total) + ")";
+          }
+        }).then(function (res) {
+          if (els.sharedUploadStatus) els.sharedUploadStatus.textContent = "✅ Đã chia sẻ: " + (res.name || file.name);
+          toast("Đã chia sẻ: " + (res.name || file.name));
+          refreshFiles();
+        }).catch(function (err) {
+          var msg = (err && err.message) ? err.message : String(err);
+          if (els.sharedUploadStatus) els.sharedUploadStatus.textContent = "❌ Thất bại (" + file.name + "): " + msg;
+          toast("❌ Gửi file thất bại: " + msg);
+        });
       });
     });
   }
@@ -472,13 +747,38 @@
     els.btnToggleWirelessPanel.textContent = forceShowWireless ? "▴ Ẩn thêm máy" : "➕ Máy khác";
     if (st.UsbDiagnostic) {
       els.usbDiagWarn.style.display = "block";
-      els.usbDiagWarn.textContent = "⚠️ " + st.UsbDiagnostic;
+      els.usbDiagWarn.innerHTML =
+        "<div>⚠️ " + escapeHtml(st.UsbDiagnostic) + "</div>" +
+        "<div style='margin-top:6px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;'>" +
+        "<button class='btn btn-sm btn-accent' id='btnOpenUsbDriverTools'>🔧 Mở Windows Optional Drivers &amp; Device Manager</button>" +
+        "<span class='file-sub'>Trên Xiaomi/Redmi: bật đủ cả 2 mục <b>USB debugging</b> + <b>USB debugging (Security settings)</b> và chọn chế độ USB <b>Truyền tệp (MTP)</b>.</span>" +
+        "</div>";
+      var drvBtn = document.getElementById("btnOpenUsbDriverTools");
+      if (drvBtn) {
+        drvBtn.onclick = function () {
+          fetch("/api/adb/open-driver-tools", { method: "POST" });
+          toast("Đã mở Windows Optional Updates & Device Manager để cài Android ADB Driver!");
+        };
+      }
     } else {
       els.usbDiagWarn.style.display = "none";
     }
 
     var mdns = st.MdnsServices || [];
+    var gws = st.HotspotGateways || [];
     els.mdnsDetectedList.innerHTML = "";
+    gws.forEach(function (gw) {
+      var gwTarget = gw + ":5555";
+      var gChip = document.createElement("button");
+      gChip.className = "mdns-chip";
+      gChip.title = "Nếu ĐT đang phát Wi-Fi Hotspot cho Laptop (sau khi đã bật cổng 5555 bằng USB), bấm để nối ngay";
+      gChip.textContent = "📡 Hotspot/Gateway: " + gwTarget;
+      gChip.onclick = function () {
+        els.stageConnectHost.value = gwTarget;
+        connectWirelessAndShow(gwTarget);
+      };
+      els.mdnsDetectedList.appendChild(gChip);
+    });
     mdns.forEach(function (svc) {
       var chip = document.createElement("button");
       chip.className = "mdns-chip";
@@ -502,6 +802,8 @@
       els.stageAdbDeviceSelect.appendChild(emptyOpt);
       els.btnStageLaunchScrcpy.style.display = "none";
       els.btnStageWebStream.style.display = "none";
+      if (els.btnStageEnableTcpip) els.btnStageEnableTcpip.style.display = "none";
+      if (els.btnStageUsbReverse) els.btnStageUsbReverse.style.display = "none";
       els.btnStageDisconnectAdb.style.display = "none";
       els.adbDevicesList.innerHTML = '<div class="empty-hint">Chưa có thiết bị Android nào đang bật USB Debugging.</div>';
       return;
@@ -517,7 +819,14 @@
 
     els.btnStageLaunchScrcpy.style.display = st.ScrcpyAvailable ? "inline-block" : "none";
     els.btnStageWebStream.style.display = st.AdbAvailable ? "inline-block" : "none";
+    if (els.btnStageEnableTcpip) {
+      var hasUsb = devs.some(function (x) { return x.Transport === "USB"; });
+      els.btnStageEnableTcpip.style.display = hasUsb ? "inline-block" : "none";
+      if (els.btnStageUsbReverse) els.btnStageUsbReverse.style.display = hasUsb ? "inline-block" : "none";
+    }
     els.btnStageDisconnectAdb.style.display = "inline-block";
+    els.btnStageLaunchScrcpy.textContent = st.MirrorRunning ? "⏹ Đóng cửa sổ 60fps" : "🚀 Mở cửa sổ 60fps";
+    els.btnStageLaunchScrcpy.classList.toggle("btn-accent", !!st.MirrorRunning);
     els.btnStageWebStream.textContent = st.WebStreamRunning ? "⏹ Dừng chiếu Web" : "📺 Chiếu & Chạm tại đây";
 
     els.adbDevicesList.innerHTML = "";
@@ -529,7 +838,7 @@
         "<div class='file-sub mono'>" + escapeHtml(d.Serial) + " • " + escapeHtml(d.State) + "</div></div>" +
         "<div class='row-gap'>" +
         "<button class='btn btn-sm btn-ghost' data-wifi>Bật Wi-Fi 5555</button>" +
-        "<button class='btn btn-sm btn-primary' data-mirror>▶ Mirror 60fps</button>" +
+        "<button class='btn btn-sm " + (st.MirrorRunning ? "btn-accent" : "btn-primary") + "' data-mirror>" + (st.MirrorRunning ? "⏹ Đóng 60fps" : "▶ Mirror 60fps") + "</button>" +
         "</div>";
       row.querySelector("[data-wifi]").onclick = function () {
         fetch("/api/adb/tcpip", {
@@ -541,11 +850,21 @@
         });
       };
       row.querySelector("[data-mirror]").onclick = function () {
+        if (st.MirrorRunning) {
+          fetch("/api/adb/scrcpy-stop", { method: "POST" })
+            .then(function (r) { return r.json(); })
+            .then(function (res) {
+              if (res.status) renderAdbStatus(res.status);
+              toast("Đã đóng cửa sổ Android 60fps!");
+            });
+          return;
+        }
         fetch("/api/adb/launch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ serial: d.Serial, maxSize: 1280, maxFps: 60, turnScreenOff: els.chkScrcpyOff.checked })
         }).then(function (r) { return r.json(); }).then(function (res) {
+          if (res.status) renderAdbStatus(res.status);
           toast(res.ok ? "Đang mở cửa sổ Android 60fps!" : (res.status && res.status.LastMessage || "Lỗi scrcpy"));
         });
       };
@@ -565,6 +884,23 @@
     navigator.clipboard && navigator.clipboard.writeText(els.mobileUrlInput.value);
     toast("Đã copy link kết nối điện thoại!");
   };
+  els.qrContainer.onclick = function () {
+    var url = els.mobileUrlInput.value || "";
+    if (!/^https?:\/\//i.test(url)) return;
+    var modal = document.getElementById("qrModal");
+    var mBox = document.getElementById("qrModalBox");
+    var mUrl = document.getElementById("qrModalUrl");
+    if (!modal || !mBox) return;
+    if (window.NexQR.renderInto) window.NexQR.renderInto(mBox, url, 360);
+    else mBox.innerHTML = window.NexQR.renderSvg(url, 340);
+    if (mUrl) mUrl.textContent = url + "  •  Bấm ra ngoài để đóng";
+    modal.classList.add("open");
+  };
+  var qrModalEl = document.getElementById("qrModal");
+  if (qrModalEl) {
+    qrModalEl.onclick = function () { qrModalEl.classList.remove("open"); };
+  }
+
   els.btnRotatePin.onclick = function () {
     fetch("/api/pin/rotate", { method: "POST" }).then(function () {
       toast("Đã tạo mã PIN mới!");
@@ -587,7 +923,17 @@
         toast(res.ok ? "Đã tạo Shortcut ngoài Desktop!" : ("Lỗi: " + (res.error || "Không tạo được")));
       });
   };
+  if (els.chkFocusWindow) {
+    els.chkFocusWindow.onchange = function () { postSettings({ focusWindow: els.chkFocusWindow.checked }); };
+  }
   els.btnToggleHttps.onclick = function () {
+    if (statusData && statusData.httpsRunning) {
+      fetch("/api/https/disable", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        toast(res.ok ? "Đã tắt HTTPS LAN." : "Không thể tắt HTTPS.");
+        fetch("/api/info").then(function (r) { return r.json(); }).then(applyStatus);
+      });
+      return;
+    }
     toast("Đang khởi tạo chứng chỉ SSL nội bộ...");
     fetch("/api/https/enable", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
       if (res.ok) {
@@ -604,9 +950,9 @@
       document.querySelectorAll("[data-preset]").forEach(function (b) { b.classList.remove("active"); });
       btn.classList.add("active");
       var p = btn.getAttribute("data-preset");
-      if (p === "smooth") postSettings({ quality: 45, maxWidth: 1280, targetFps: 45 });
-      else if (p === "sharp") postSettings({ quality: 82, maxWidth: 1920, targetFps: 24 });
-      else postSettings({ quality: 62, maxWidth: 1280, targetFps: 24 });
+      if (p === "smooth") postSettings({ quality: 58, maxWidth: 1280, targetFps: 45 });
+      else if (p === "sharp") postSettings({ quality: 86, maxWidth: 1920, targetFps: 30 });
+      else postSettings({ quality: 76, maxWidth: 1920, targetFps: 30 });
     };
   });
 
@@ -618,6 +964,7 @@
       document.getElementById("tab-" + btn.getAttribute("data-tab")).classList.add("active");
       if (btn.getAttribute("data-tab") === "files") refreshFiles();
       if (btn.getAttribute("data-tab") === "adb") refreshAdb();
+      if (btn.getAttribute("data-tab") === "settings") loadAppSettings();
     };
   });
 
@@ -626,6 +973,55 @@
   }
   els.btnMirrorFlip.onclick = function () { mirrorFlip = !mirrorFlip; updateMirrorTransform(); };
   els.btnMirrorRotate.onclick = function () { mirrorRot = (mirrorRot + 90) % 360; updateMirrorTransform(); };
+  if (els.btnOpenStage) {
+    els.btnOpenStage.onclick = function () {
+      var port = (statusData && statusData.httpPort) ? statusData.httpPort : (location.port || 9876);
+      window.open("http://127.0.0.1:" + port + "/stage", "_blank", "width=1280,height=720");
+    };
+  }
+  if (els.btnCopyStudioObs) {
+    els.btnCopyStudioObs.onclick = function () {
+      var port = (statusData && statusData.httpPort) ? statusData.httpPort : (location.port || 9876);
+      var url = "http://127.0.0.1:" + port + "/stream/studio.mjpeg";
+      if (navigator.clipboard) navigator.clipboard.writeText(url);
+      toast("🎥 Đã copy link OBS Studio 2 góc quay: " + url);
+    };
+  }
+  if (els.studioModeSelect) {
+    els.studioModeSelect.onchange = function () {
+      fetch("/api/studio/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: els.studioModeSelect.value })
+      });
+    };
+  }
+  if (els.btnSaveReplay30s) {
+    els.btnSaveReplay30s.onclick = function () {
+      fetch("/api/replay/save", { method: "POST" })
+        .then(function (r) { return r.json().then(function (res) { return { ok: r.ok && res.ok, res: res }; }); })
+        .then(function (o) {
+          if (o.ok) {
+            toast("🎬 Đã lưu Replay 30s: " + o.res.name + " (" + o.res.frames + " frames)");
+            refreshFiles();
+          } else {
+            toast("⚠️ " + ((o.res && o.res.error) || "Chưa có khung hình trong buffer."));
+          }
+        });
+    };
+  }
+  if (els.chkReplayPrivacy) {
+    els.chkReplayPrivacy.onchange = function () {
+      fetch("/api/replay/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ privacyPaused: els.chkReplayPrivacy.checked })
+      }).then(function () {
+        toast(els.chkReplayPrivacy.checked ? "🔒 Đã bật Chế độ Riêng tư & xóa buffer 30s!" : "⏪ Đã bật lại Replay Buffer.");
+        fetch("/api/info").then(function (r) { return r.json(); }).then(applyStatus);
+      });
+    };
+  }
   els.btnCopyObsStream.onclick = function () {
     var port = (statusData && statusData.httpPort) ? statusData.httpPort : (location.port || 9876);
     var url = "http://127.0.0.1:" + port + "/stream/phone.mjpeg";
@@ -637,9 +1033,21 @@
   };
   els.btnMirrorSnapshot.onclick = function () {
     if (!lastMirrorBlob) { toast("Chưa có khung hình điện thoại để chụp."); return; }
-    fetch("/api/snapshot", { method: "POST", body: lastMirrorBlob }).then(function (r) { return r.json(); }).then(function (res) {
-      if (res.ok) toast("Đã lưu ảnh chụp vào ReceivedFiles: " + res.name);
-    });
+    fetch("/api/snapshot", { method: "POST", body: lastMirrorBlob })
+      .then(function (r) {
+        return r.text().then(function (txt) {
+          var res = null;
+          try { res = JSON.parse(txt); } catch (e) {}
+          if (!r.ok || !res || !res.ok) {
+            var errMsg = (res && res.error) || ("HTTP " + r.status);
+            throw new Error(errMsg);
+          }
+          toast("Đã lưu ảnh chụp vào ReceivedFiles: " + res.name);
+        });
+      })
+      .catch(function (err) {
+        toast("Chụp ảnh thất bại: " + (err && err.message ? err.message : "Mất kết nối máy chủ"));
+      });
   };
 
   els.sharedDropzone.onclick = function () { els.sharedFileInput.click(); };
@@ -798,12 +1206,22 @@
   els.btnTabInstallAdb.onclick = triggerInstallAdb;
 
   els.btnStageLaunchScrcpy.onclick = function () {
+    if (adbStatusCache && adbStatusCache.MirrorRunning) {
+      fetch("/api/adb/scrcpy-stop", { method: "POST" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res.status) renderAdbStatus(res.status);
+          toast("Đã đóng cửa sổ điều khiển 60fps!");
+        });
+      return;
+    }
     var serial = els.stageAdbDeviceSelect.value || "";
     fetch("/api/adb/launch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ serial: serial, maxSize: 1280, maxFps: 60, turnScreenOff: els.chkScrcpyOff.checked })
     }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.status) renderAdbStatus(res.status);
       toast(res.ok ? "Đã mở cửa sổ điều khiển Android 60fps!" : (res.status && res.status.LastMessage || "Lỗi mở scrcpy"));
     });
   };
@@ -822,6 +1240,86 @@
       toast(nextActive ? "Đang chiếu màn hình Android lên Stage..." : "Đã dừng chiếu Web ADB.");
     });
   };
+
+  if (els.btnStageUsbReverse) {
+    els.btnStageUsbReverse.onclick = function () {
+      var serial = els.stageAdbDeviceSelect.value || "";
+      fetch("/api/adb/usb-reverse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: serial })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.status) renderAdbStatus(res.status);
+        toast(res.message || "Đã kích hoạt cầu nối USB 1ms!");
+        if (res.ok) {
+          qrMode = "usb";
+          document.querySelectorAll("[data-qrmode]").forEach(function (x) { x.classList.toggle("active", x.getAttribute("data-qrmode") === "usb"); });
+          updateQrAndUrl();
+        }
+      });
+    };
+  }
+
+  if (els.btnVirtualDisplayHelp) {
+    els.btnVirtualDisplayHelp.onclick = function () {
+      fetch("/api/display/settings", { method: "POST" });
+      toast("Đã mở Display Settings Windows — nếu dùng màn hình ảo VDD (Parsec/IddSample), chọn Extend rồi đổi Màn hình #2 ở ô bên dưới!");
+    };
+  }
+
+  if (els.btnToggleMotionCam) {
+    els.btnToggleMotionCam.onclick = function () {
+      fetch("/api/cam/motion", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        toast(res.enabled ? "🚨 Đã BẬT chế độ Camera Chống trộm (trên tab Chiếu ĐT → PC)!" : "Đã tắt chế độ Chống trộm.");
+      });
+    };
+  }
+
+  if (els.chkAutoPhotoClip) {
+    els.chkAutoPhotoClip.onchange = function () {
+      fetch("/api/adb/photo-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: els.chkAutoPhotoClip.checked })
+      }).then(function () {
+        toast(els.chkAutoPhotoClip.checked ? "📸 Đã bật: Chụp ảnh ĐT → Tự copy vào Clipboard PC!" : "Đã tắt tự đồng bộ ảnh chụp ĐT.");
+      });
+    };
+  }
+
+  function sendTeleprompter(running) {
+    fetch("/api/teleprompter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: (els.teleprompterText && els.teleprompterText.value) || "",
+        speed: Number((els.teleprompterSpeed && els.teleprompterSpeed.value) || 40),
+        running: !!running
+      })
+    }).then(function () {
+      toast(running ? "📜 Đang chạy Máy Nhắc Chữ lên Điện thoại!" : "Đã dừng Máy Nhắc Chữ.");
+    });
+  }
+  if (els.btnTeleprompterStart) els.btnTeleprompterStart.onclick = function () { sendTeleprompter(true); };
+  if (els.btnTeleprompterStop) els.btnTeleprompterStop.onclick = function () { sendTeleprompter(false); };
+
+  if (els.btnStageEnableTcpip) {
+    els.btnStageEnableTcpip.onclick = function () {
+      var serial = els.stageAdbDeviceSelect.value || "";
+      fetch("/api/adb/tcpip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: serial })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.status) renderAdbStatus(res.status);
+        toast(res.message || "Đã mở cổng ADB 5555 cho Hotspot/Wi-Fi!");
+      });
+    };
+  }
 
   els.btnStageDisconnectAdb.onclick = function () {
     var serial = els.stageAdbDeviceSelect.value || "";
@@ -957,9 +1455,23 @@
         var card = document.createElement("div");
         card.className = "notif-card";
         card.innerHTML =
-          "<div class='notif-top'><span>" + escapeHtml(n.AppLabel || n.PackageName) + "</span><span>" + escapeHtml(n.SeenAt || "") + "</span></div>" +
+          "<div class='notif-top'><span>" + escapeHtml(n.AppLabel || n.PackageName) + "</span>" +
+          "<div class='row-gap'><span>" + escapeHtml(n.SeenAt || "") + "</span>" +
+          (n.PackageName ? "<button class='btn btn-sm btn-ghost' style='padding:2px 7px; font-size:11px;' data-openpkg>📲 Mở ĐT</button>" : "") +
+          "</div></div>" +
           "<div class='notif-title'>" + escapeHtml(n.Title || "(Không tiêu đề)") + "</div>" +
           "<div class='notif-body'>" + escapeHtml(n.Text || "") + "</div>";
+        var openBtn = card.querySelector("[data-openpkg]");
+        if (openBtn) {
+          openBtn.onclick = function () {
+            fetch("/api/adb/notif/open", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ package: n.PackageName, serial: els.stageAdbDeviceSelect.value || "" })
+            });
+            toast("Đang mở " + (n.AppLabel || n.PackageName) + " trên Điện thoại!");
+          };
+        }
         els.notifsList.appendChild(card);
       });
     }
@@ -1140,17 +1652,26 @@
   function renderTunnelStatus(t) {
     if (!t) return;
     if (t.installing) {
+      els.tunnelStatusLabel.style.color = "";
       els.tunnelStatusLabel.textContent = "⏳ Đang tải cloudflared.exe...";
       els.btnTunnelToggle.disabled = true;
     } else if (t.running) {
+      els.tunnelStatusLabel.style.color = t.publicUrl ? "#6ee7b7" : "#fcd34d";
       els.tunnelStatusLabel.textContent = t.publicUrl ? ("🟢 Online: " + t.publicUrl) : "🟡 Đang mở đường hầm...";
       els.btnTunnelToggle.disabled = false;
       els.btnTunnelToggle.textContent = "⏹ Tắt Tunnel";
     } else if (!t.available) {
+      els.tunnelStatusLabel.style.color = "";
       els.tunnelStatusLabel.textContent = "🌐 Chưa có cloudflared.exe";
       els.btnTunnelToggle.disabled = false;
       els.btnTunnelToggle.textContent = "⬇ Tải & Bật 4G";
+    } else if (t.error) {
+      els.tunnelStatusLabel.style.color = "#fda4af";
+      els.tunnelStatusLabel.textContent = "⚠️ " + (t.message || "Lỗi mở Tunnel 4G");
+      els.btnTunnelToggle.disabled = false;
+      els.btnTunnelToggle.textContent = "🌐 Thử bật lại";
     } else {
+      els.tunnelStatusLabel.style.color = "";
       els.tunnelStatusLabel.textContent = "🌐 Tunnel 4G: Đang tắt";
       els.btnTunnelToggle.disabled = false;
       els.btnTunnelToggle.textContent = "🌐 Bật Tunnel 4G";
@@ -1253,8 +1774,206 @@
 
   setInterval(refreshAdb, 5000);
 
+  function applyExtendedStatus(ext) {
+    if (!ext) return;
+    var isExtend = ext.mode === "extend";
+    if (els.btnModeMirror) els.btnModeMirror.classList.toggle("active", !isExtend);
+    if (els.btnModeExtend) els.btnModeExtend.classList.toggle("active", isExtend);
+    if (els.btnStopExtend) els.btnStopExtend.style.display = isExtend ? "inline-block" : "none";
+    if (els.extendStateBadge) {
+      if (!isExtend) {
+        els.extendStateBadge.textContent = "🪞 Bản sao";
+        els.extendStateBadge.style.color = "#cbd5e1";
+      } else if (ext.state === "transient_disconnect") {
+        els.extendStateBadge.textContent = "📡 Mất Wi-Fi tạm — đang giữ chỗ";
+        els.extendStateBadge.style.color = "#fcd34d";
+      } else if (ext.pinWindowActive && ext.pinnedTitle) {
+        els.extendStateBadge.textContent = "📌 Ghim: " + ext.pinnedTitle.slice(0, 22);
+        els.extendStateBadge.style.color = "#34d399";
+      } else {
+        els.extendStateBadge.textContent = ext.hasSecondaryMonitor ? "🖥️+ Màn #2 mở rộng" : "🖥️+ Mở rộng";
+        els.extendStateBadge.style.color = "#38bdf8";
+      }
+    }
+    if (els.pinWindowSelect && ext.pinnedHwnd) {
+      els.pinWindowSelect.value = String(ext.pinnedHwnd);
+    }
+  }
+
+  function refreshOpenWindows() {
+    if (!els.pinWindowSelect) return;
+    fetch("/api/display/windows")
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var wins = data.windows || [];
+        var prev = els.pinWindowSelect.value;
+        els.pinWindowSelect.innerHTML = "";
+        if (!wins.length) {
+          var emp = document.createElement("option");
+          emp.value = "";
+          emp.textContent = "-- Chưa có cửa sổ mở --";
+          els.pinWindowSelect.appendChild(emp);
+        } else {
+          wins.forEach(function (w) {
+            var o = document.createElement("option");
+            o.value = String(w.Hwnd);
+            o.textContent = "[" + (w.ProcessName || "App") + "] " + w.Title;
+            els.pinWindowSelect.appendChild(o);
+          });
+          if (prev) els.pinWindowSelect.value = prev;
+        }
+        if (data.extended) applyExtendedStatus(data.extended);
+      });
+  }
+
+  if (els.btnModeMirror) {
+    els.btnModeMirror.onclick = function () {
+      fetch("/api/display/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "mirror", action: "stop_extend" })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.summary) toast(res.summary);
+        if (res.extended) applyExtendedStatus(res.extended);
+      });
+    };
+  }
+  if (els.btnModeExtend) {
+    els.btnModeExtend.onclick = function () {
+      fetch("/api/display/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "extend" })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.summary) toast(res.summary);
+        if (res.extended) applyExtendedStatus(res.extended);
+        refreshOpenWindows();
+      });
+    };
+  }
+  if (els.btnRefreshWindows) els.btnRefreshWindows.onclick = refreshOpenWindows;
+  if (els.btnPinSelectedWin) {
+    els.btnPinSelectedWin.onclick = function () {
+      var hwnd = Number((els.pinWindowSelect && els.pinWindowSelect.value) || 0);
+      fetch("/api/display/pin-window", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hwnd: hwnd })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        toast(res.ok ? ("📌 Đã ghim độc lập: " + res.title) : ("⚠️ " + (res.error || "Không ghim được")));
+        if (res.extended) applyExtendedStatus(res.extended);
+      });
+    };
+  }
+  if (els.btnShuttleWin) {
+    els.btnShuttleWin.onclick = function () {
+      fetch("/api/display/shuttle", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.summary) toast(res.summary);
+        if (res.extended) applyExtendedStatus(res.extended);
+      });
+    };
+  }
+  if (els.btnRescueWins) {
+    els.btnRescueWins.onclick = function () {
+      fetch("/api/display/rescue", { method: "POST" }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.summary) toast("🛟 " + res.summary);
+        if (res.extended) applyExtendedStatus(res.extended);
+      });
+    };
+  }
+  if (els.btnStopExtend) {
+    els.btnStopExtend.onclick = function () {
+      fetch("/api/display/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "mirror", action: "stop_extend" })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.summary) toast("⏹ " + res.summary);
+        if (res.extended) applyExtendedStatus(res.extended);
+      });
+    };
+  }
+
+  function renderAppSettings(cfg, receivedDir, sharedDir, dataDir) {
+    if (!cfg) return;
+    if (els.chkSetStartWithWin) els.chkSetStartWithWin.checked = !!cfg.StartWithWindows;
+    if (els.chkSetSilentTray) els.chkSetSilentTray.checked = !!cfg.SilentTrayStartup;
+    if (els.chkSetAutoHttps) els.chkSetAutoHttps.checked = !!cfg.AutoStartHttps;
+    if (els.numSetHttpPort) els.numSetHttpPort.value = cfg.HttpPort || 9876;
+    if (els.chkSetKeepFixedPin) els.chkSetKeepFixedPin.checked = !!cfg.KeepFixedPin;
+    if (els.txtSetFixedPin && document.activeElement !== els.txtSetFixedPin) {
+      els.txtSetFixedPin.value = cfg.FixedPin || "";
+    }
+    if (els.numSetProxDelay) els.numSetProxDelay.value = cfg.ProximityDelaySec || 15;
+    if (els.chkSetReplayEnabled) els.chkSetReplayEnabled.checked = !!cfg.ReplayEnabled;
+    if (els.selSetReplayMb) els.selSetReplayMb.value = String(cfg.ReplayMaxMb || 96);
+    if (els.txtSetFilesRoot && document.activeElement !== els.txtSetFilesRoot) {
+      els.txtSetFilesRoot.value = cfg.CustomFilesRoot || "";
+    }
+    if (els.setEffectiveDirs) {
+      var parts = [];
+      if (dataDir) parts.push("Config: " + dataDir + "\\AppSettings.json");
+      if (receivedDir) parts.push("Nhận: " + receivedDir);
+      if (sharedDir) parts.push("Chia sẻ: " + sharedDir);
+      if (parts.length) els.setEffectiveDirs.textContent = parts.join("  •  ");
+    }
+  }
+
+  function loadAppSettings() {
+    fetch("/api/app-settings")
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.settings) renderAppSettings(res.settings, res.receivedDir, res.sharedDir, res.dataDir);
+      });
+  }
+
+  if (els.btnSaveAppSettings) {
+    els.btnSaveAppSettings.onclick = function () {
+      var payload = {
+        startWithWindows: !!(els.chkSetStartWithWin && els.chkSetStartWithWin.checked),
+        silentTrayStartup: !!(els.chkSetSilentTray && els.chkSetSilentTray.checked),
+        autoStartHttps: !!(els.chkSetAutoHttps && els.chkSetAutoHttps.checked),
+        httpPort: Number((els.numSetHttpPort && els.numSetHttpPort.value) || 9876),
+        keepFixedPin: !!(els.chkSetKeepFixedPin && els.chkSetKeepFixedPin.checked),
+        fixedPin: (els.txtSetFixedPin && els.txtSetFixedPin.value.trim()) || "",
+        proximityDelaySec: Number((els.numSetProxDelay && els.numSetProxDelay.value) || 15),
+        replayEnabled: !!(els.chkSetReplayEnabled && els.chkSetReplayEnabled.checked),
+        replayMaxMb: Number((els.selSetReplayMb && els.selSetReplayMb.value) || 96),
+        customFilesRoot: (els.txtSetFilesRoot && els.txtSetFilesRoot.value.trim()) || ""
+      };
+      fetch("/api/app-settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res.ok) {
+          renderAppSettings(res.settings, res.receivedDir, res.sharedDir, "");
+          toast("✅ Đã lưu cài đặt vào AppSettings.json!");
+          refreshFiles();
+        } else {
+          toast("⚠️ Không lưu được cài đặt.");
+        }
+      });
+    };
+  }
+
+  if (els.btnResetAppSettings) {
+    els.btnResetAppSettings.onclick = function () {
+      fetch("/api/app-settings/reset", { method: "POST" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res.ok) {
+            renderAppSettings(res.settings, res.receivedDir, res.sharedDir, "");
+            toast("↺ Đã khôi phục cài đặt về mặc định!");
+            refreshFiles();
+          }
+        });
+    };
+  }
+
   connectWs();
   refreshFiles();
   refreshAdb();
   refreshAiModels();
+  refreshOpenWindows();
 })();

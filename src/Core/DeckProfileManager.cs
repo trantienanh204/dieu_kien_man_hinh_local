@@ -177,6 +177,7 @@ namespace NexLink.Core
                 Btn("def_vold", "Default", "Giảm âm", "🔉", "", "macro", "vol_down"),
                 Btn("def_mute", "Default", "Tắt tiếng", "🔇", "", "macro", "vol_mute"),
                 Btn("def_shot", "Default", "Chụp PC", "📸", "violet", "macro", "screenshot"),
+                Btn("def_rply", "Default", "Lưu 30s", "🎬", "cyan", "macro", "save_replay"),
                 Btn("def_desk", "Default", "Desktop", "🖥️", "", "macro", "show_desktop"),
                 Btn("def_task", "Default", "Task View", "🪟", "", "macro", "task_view"),
                 Btn("def_atab", "Default", "Alt + Tab", "⇄", "", "macro", "alt_tab"),

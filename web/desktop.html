@@ -51,13 +51,14 @@
             <span class="pin-badge" id="pinBadge">PIN: ----</span>
           </div>
 
-          <div class="preset-row" id="qrModeRow">
+          <div class="preset-row" id="qrModeRow" style="grid-template-columns: repeat(4, 1fr);">
             <button class="chip active" data-qrmode="control">📱 Điều khiển</button>
             <button class="chip" data-qrmode="view">👁️ Chỉ Xem</button>
+            <button class="chip" data-qrmode="usb">⚡ USB 1ms</button>
             <button class="chip" data-qrmode="tunnel">🌐 Từ xa 4G</button>
           </div>
 
-          <div class="qr-wrap" id="qrContainer"></div>
+          <div class="qr-wrap" id="qrContainer" title="Bấm vào mã QR để phóng to khi quét từ xa"></div>
 
           <div class="field-row">
             <label>Card mạng / IP</label>
@@ -89,6 +90,28 @@
           <div class="card-head">
             <h3>Cấu hình chiếu Laptop → ĐT</h3>
           </div>
+          <div class="field-row" style="margin-bottom:8px;">
+            <div class="label-between" style="margin-bottom:4px;">
+              <label>Chế độ hiển thị</label>
+              <span class="badge-pill" id="extendStateBadge" style="font-size:10px;">🪞 Bản sao</span>
+            </div>
+            <div class="preset-row" style="margin-bottom:6px;">
+              <button class="chip active" id="btnModeMirror" title="Chiếu giống màn hình Laptop">🪞 Chiếu bản sao</button>
+              <button class="chip" id="btnModeExtend" title="Mở rộng màn số 2 hoặc Ghim riêng 1 cửa sổ độc lập để gõ app khác trên Laptop">🖥️+ Mở rộng / Ghim</button>
+            </div>
+            <div id="extendControlBox" style="background:rgba(15,23,42,0.55); border:1px solid rgba(148,163,184,0.2); border-radius:10px; padding:8px; display:flex; flex-direction:column; gap:6px;">
+              <div style="display:flex; gap:4px; align-items:center;">
+                <select id="pinWindowSelect" class="input" style="font-size:11px; padding:4px 6px; flex:1;" title="Chọn 1 cửa sổ tài liệu để ghim độc lập lên điện thoại"></select>
+                <button class="btn btn-sm btn-ghost" id="btnRefreshWindows" title="Làm mới danh sách cửa sổ">↻</button>
+                <button class="btn btn-sm btn-accent" id="btnPinSelectedWin" title="Ghim riêng cửa sổ này lên ĐT (Laptop gõ app khác không bị đè)">📌 Ghim</button>
+              </div>
+              <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                <button class="btn btn-sm btn-ghost" id="btnShuttleWin" title="Phím tắt Ctrl+Alt+M: Đưa/Ghim cửa sổ hiện tại hoặc gọi về">🚀 Đưa/Ghim (Ctrl+Alt+M)</button>
+                <button class="btn btn-sm btn-ghost" id="btnRescueWins" title="Phím tắt Ctrl+Alt+R: Đưa toàn bộ cửa sổ bị kẹt ở màn phụ về Laptop">🛟 Cứu hộ (Ctrl+Alt+R)</button>
+                <button class="btn btn-sm btn-ghost" id="btnStopExtend" style="color:#fca5a5; display:none;" title="Chủ động ngừng dùng màn hình phụ &amp; trả cửa sổ về Laptop ngay">⏹ Ngừng màn phụ</button>
+              </div>
+            </div>
+          </div>
           <div class="preset-row">
             <button class="chip" data-preset="smooth">⚡ Siêu mượt</button>
             <button class="chip active" data-preset="balanced">⚖ Cân bằng</button>
@@ -96,16 +119,19 @@
           </div>
 
           <div class="field-row">
-            <label>Màn hình chiếu</label>
+            <div class="label-between">
+              <label>Màn hình chiếu</label>
+              <button class="btn btn-sm btn-ghost" id="btnVirtualDisplayHelp" style="padding:2px 7px; font-size:11px;" title="Mở Cài đặt Màn hình Windows để thêm/mở rộng màn hình #2">🖥️+ Màn #2</button>
+            </div>
             <select id="monitorSelect" class="input"></select>
           </div>
 
           <div class="field-row">
             <div class="label-between">
               <label>Chất lượng JPEG</label>
-              <span id="qualityVal" class="mono">62%</span>
+              <span id="qualityVal" class="mono">76%</span>
             </div>
-            <input type="range" id="qualityRange" min="20" max="92" value="62" />
+            <input type="range" id="qualityRange" min="20" max="92" value="76" />
           </div>
 
           <div class="grid-2">
@@ -113,17 +139,17 @@
               <label>Độ phân giải</label>
               <select id="maxWidthSelect" class="input">
                 <option value="854">480p (Siêu nhẹ)</option>
-                <option value="1280" selected>720p (HD)</option>
+                <option value="1280">720p (HD)</option>
                 <option value="1600">900p (Nét)</option>
-                <option value="1920">1080p (Full HD)</option>
+                <option value="1920" selected>1080p (Full HD)</option>
               </select>
             </div>
             <div class="field-row">
               <label>FPS mục tiêu</label>
               <select id="fpsSelect" class="input">
                 <option value="15">15 FPS</option>
-                <option value="24" selected>24 FPS</option>
-                <option value="30">30 FPS</option>
+                <option value="24">24 FPS</option>
+                <option value="30" selected>30 FPS</option>
                 <option value="45">45 FPS</option>
                 <option value="60">60 FPS</option>
               </select>
@@ -131,6 +157,10 @@
           </div>
 
           <div class="power-toggles">
+            <label class="switch-label">
+              <input type="checkbox" id="chkFocusWindow" />
+              <span>🪟 Chỉ chiếu 1 cửa sổ đang mở</span>
+            </label>
             <label class="switch-label">
               <input type="checkbox" id="chkKeepAwake" />
               <span>☀ Giữ màn hình PC luôn sáng</span>
@@ -162,6 +192,7 @@
           <button class="tab-btn" data-tab="files">📂 Files</button>
           <button class="tab-btn" data-tab="clipboard">📋 Clip</button>
           <button class="tab-btn" data-tab="adb">🔌 ADB</button>
+          <button class="tab-btn" data-tab="settings">⚙️ Cài đặt</button>
         </nav>
 
         <div class="tab-panel active glass" id="tab-mirror">
@@ -173,6 +204,8 @@
               </select>
               <button class="btn btn-sm btn-primary" id="btnStageLaunchScrcpy" style="display:none;">🚀 Mở cửa sổ 60fps (scrcpy)</button>
               <button class="btn btn-sm btn-accent" id="btnStageWebStream" style="display:none;">📺 Chiếu &amp; Chạm tại đây</button>
+              <button class="btn btn-sm btn-ghost" id="btnStageUsbReverse" style="display:none;" title="Mở cầu nối Web qua dây USB 1ms không cần Wi-Fi">⚡ USB Web 1ms</button>
+              <button class="btn btn-sm btn-ghost" id="btnStageEnableTcpip" style="display:none;" title="Mở cổng ADB 5555 trên ĐT đang cắm USB để rút cáp vẫn dùng được qua Hotspot 4G">📶 Bật Hotspot 5555</button>
               <button class="btn btn-sm btn-ghost" id="btnStageDisconnectAdb" style="display:none;" title="Dừng chiếu/điều khiển và ngắt ADB để đổi máy khác">⏹ Thoát ĐT này</button>
               <button class="btn btn-sm btn-ghost" id="btnToggleWirelessPanel" style="display:none;" title="Hiện khung kết nối thêm hoặc đổi điện thoại khác">➕ Máy khác</button>
               <button class="btn btn-sm btn-ghost" id="btnEdgeSwitch" title="Kéo chuột chạm mép màn hình Laptop để nhảy sang điều khiển ĐT">🖱️ Xuyên mép: Tắt</button>
@@ -188,8 +221,8 @@
           <div class="wireless-adb-card" id="wirelessAdbCard" style="display:none;">
             <div class="diag-warn" id="usbDiagWarn" style="display:none;"></div>
             <div class="wireless-head">
-              <strong>📶 Kết nối Android Không Dây (Không cần cáp USB / Driver)</strong>
-              <span class="hint-inline">Android → Tùy chọn nhà phát triển → Gỡ lỗi không dây</span>
+              <strong>📶 Kết nối Android Không Dây / Điểm phát Hotspot / USB</strong>
+              <span class="hint-inline">Dùng Wi-Fi chung: bật Gỡ lỗi không dây • ĐT đang phát Hotspot: dùng Cáp USB hoặc cổng 5555</span>
             </div>
             <div id="mdnsDetectedList" class="mdns-list"></div>
             <div class="wireless-grid">
@@ -215,6 +248,19 @@
               <span id="phoneMirrorLabel">Đang chờ luồng hình từ điện thoại...</span>
             </div>
             <div class="stage-actions">
+              <button class="btn btn-sm btn-accent" id="btnOpenStage" title="Mở cửa sổ trình chiếu sạch /stage (không lộ Dashboard)">🎬 Mở Stage sạch</button>
+              <button class="btn btn-sm btn-ghost" id="btnCopyStudioObs" title="Copy URL MJPEG ghép 2 góc quay (Laptop + Cam ĐT) vào OBS">🎥 OBS 2 Góc</button>
+              <select id="studioModeSelect" class="select-sm" title="Góc quay Studio / Stage">
+                <option value="both">🎬 Cả hai (PiP)</option>
+                <option value="screen">🖥️ Chỉ màn hình</option>
+                <option value="cam">📷 Chỉ camera</option>
+              </select>
+              <button class="btn btn-sm btn-accent" id="btnSaveReplay30s" title="Lưu lại 30 giây màn hình vừa qua thành clip .avi">⏪ Lưu 30s</button>
+              <label class="toggle-chip" style="font-size:12px;" title="Bật riêng tư: xóa sạch buffer 30s trước đó & tạm ngưng ghi hình">
+                <input type="checkbox" id="chkReplayPrivacy" /> 🔒 Riêng tư Replay
+              </label>
+              <span class="badge-pill" id="replayTelemetryPill" style="font-size:11px;">⏪ Đang đệm: 0 MB</span>
+              <button class="btn btn-sm btn-ghost" id="btnToggleMotionCam" title="Tự chụp &amp; báo động khi Camera ĐT phát hiện chuyển động">🚨 Chống trộm: Tắt</button>
               <button class="btn btn-sm btn-ghost" id="btnCopyObsStream" title="Copy URL MJPEG để đưa Camera điện thoại vào OBS Virtual Camera (dùng cho Zoom/Meet/Zalo)">📹 Link OBS Cam</button>
               <button class="btn btn-sm btn-ghost" id="btnMirrorFlip">⇄ Lật gương</button>
               <button class="btn btn-sm btn-ghost" id="btnMirrorRotate">↻ Xoay 90°</button>
@@ -276,6 +322,7 @@
                 <input type="file" id="sharedFileInput" multiple hidden />
                 <div>Kéo thả file vào đây hoặc <span class="link-like">chọn file trên Laptop</span> để điện thoại tải xuống tức thì</div>
               </div>
+              <div id="sharedUploadStatus" style="font-size:12px; color:#94a3b8; margin-top:6px;"></div>
               <div id="sharedList" class="file-list"></div>
             </div>
           </div>
@@ -399,6 +446,12 @@
 
             <div class="glass-sub">
               <div class="row-gap" style="flex-wrap:wrap; align-items:center; justify-content:space-between;">
+                <label class="switch-label">
+                  <input type="checkbox" id="chkAutoPhotoClip" checked />
+                  <span>📸 Tự động: Chụp ảnh/Screenshot trên ĐT → Dán thẳng vào Clipboard PC</span>
+                </label>
+              </div>
+              <div class="row-gap" style="flex-wrap:wrap; align-items:center; justify-content:space-between; margin-top:6px;">
                 <strong>🛏️ Hẹn giờ nguồn &amp; Màn hình Laptop:</strong>
                 <div class="row-gap" style="flex-wrap:wrap;">
                   <button class="btn btn-sm btn-ghost" data-pwr="monitor_off" data-mins="0">🌙 Tắt MH ngay</button>
@@ -462,14 +515,107 @@
                 <input type="text" id="aiPromptInput" class="input input-compact" placeholder="Hoặc nhập câu hỏi/yêu cầu riêng cho AI về đoạn chữ ở trên..." />
                 <button class="btn btn-sm btn-primary" id="btnAiAsk">🚀 Hỏi AI</button>
               </div>
-              <textarea id="aiAnswerText" class="clip-textarea" style="flex:1; min-height:110px;" readonly placeholder="Kết quả từ Ollama AI sẽ hiển thị tại đây..."></textarea>
+              <textarea id="aiAnswerText" class="clip-textarea" style="flex:1; min-height:95px;" readonly placeholder="Kết quả từ Ollama AI sẽ hiển thị tại đây..."></textarea>
             </div>
+
+            <div class="glass-sub">
+              <div class="col-head" style="margin-bottom:6px;">
+                <strong>📜 Máy Nhắc Chữ (Teleprompter chạy mượt lên ĐT)</strong>
+                <div class="row-gap">
+                  <label class="file-sub">Tốc độ:</label>
+                  <input type="range" id="teleprompterSpeed" min="15" max="110" value="40" style="width:90px;" />
+                  <button class="btn btn-sm btn-primary" id="btnTeleprompterStart">▶ Chiếu lên ĐT</button>
+                  <button class="btn btn-sm btn-ghost" id="btnTeleprompterStop">⏹ Dừng</button>
+                </div>
+              </div>
+              <input type="text" id="teleprompterText" class="input input-compact" placeholder="Dán kịch bản/nội dung thuyết trình để chạy chữ cỡ lớn trên màn hình điện thoại..." />
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel glass" id="tab-settings">
+          <div class="col-head" style="margin-bottom:10px;">
+            <div>
+              <strong style="font-size:15px;">⚙️ Cài đặt Hệ thống &amp; Tự lưu cấu hình (AppSettings.json)</strong>
+              <div class="file-sub">Mọi thay đổi ở Sidebar và trong mục này được lưu tự động cho các lần mở app sau.</div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-sm btn-ghost" id="btnResetAppSettings" style="color:#fca5a5;">↺ Khôi phục mặc định</button>
+              <button class="btn btn-sm btn-primary" id="btnSaveAppSettings">💾 Lưu Cài đặt</button>
+            </div>
+          </div>
+
+          <div class="grid-2" style="gap:12px;">
+            <div class="glass-sub" style="display:flex; flex-direction:column; gap:10px;">
+              <strong>🖥️ Hệ thống &amp; Mạng</strong>
+              <label class="switch-label">
+                <input type="checkbox" id="chkSetStartWithWin" />
+                <span>Khởi động cùng Windows (chế độ khay hệ thống)</span>
+              </label>
+              <label class="switch-label">
+                <input type="checkbox" id="chkSetSilentTray" />
+                <span>Chạy ngầm dưới Tray khi mở (không tự bật trình duyệt)</span>
+              </label>
+              <label class="switch-label">
+                <input type="checkbox" id="chkSetAutoHttps" />
+                <span>Tự động bật HTTPS LAN ngay khi khởi động</span>
+              </label>
+              <div class="field-row">
+                <label>Cổng HTTP ưu tiên (mặc định 9876 — áp dụng lần mở sau)</label>
+                <input type="number" id="numSetHttpPort" class="input input-compact" min="1024" max="65530" value="9876" />
+              </div>
+            </div>
+
+            <div class="glass-sub" style="display:flex; flex-direction:column; gap:10px;">
+              <strong>🔐 Bảo mật &amp; Replay 30s</strong>
+              <label class="switch-label">
+                <input type="checkbox" id="chkSetKeepFixedPin" />
+                <span>Giữ mã PIN cố định giữa các lần mở app</span>
+              </label>
+              <div class="field-row">
+                <label>Mã PIN cố định (4–8 chữ số)</label>
+                <input type="text" id="txtSetFixedPin" class="input input-compact mono" maxlength="8" placeholder="Vd: 4826" />
+              </div>
+              <div class="field-row">
+                <label>Thời gian chờ Tự khóa PC khi ĐT rời đi (5–120 giây)</label>
+                <input type="number" id="numSetProxDelay" class="input input-compact" min="5" max="120" value="15" />
+              </div>
+              <div class="grid-2" style="gap:8px; align-items:end;">
+                <label class="switch-label">
+                  <input type="checkbox" id="chkSetReplayEnabled" checked />
+                  <span>Bật ghi đệm Replay 30s</span>
+                </label>
+                <div class="field-row">
+                  <label>Giới hạn RAM Replay</label>
+                  <select id="selSetReplayMb" class="input input-compact">
+                    <option value="48">48 MB (Nhẹ)</option>
+                    <option value="96" selected>96 MB (Chuẩn)</option>
+                    <option value="192">192 MB (Nét lâu)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="glass-sub" style="margin-top:12px; display:flex; flex-direction:column; gap:8px;">
+            <strong>📂 Thư mục lưu tệp &amp; Dữ liệu</strong>
+            <div class="field-row">
+              <label>Thư mục gốc tùy chỉnh cho ReceivedFiles &amp; SharedFiles (để trống = dùng thư mục mặc định cạnh app)</label>
+              <input type="text" id="txtSetFilesRoot" class="input input-compact mono" placeholder="Để trống = dùng thư mục data/ mặc định" />
+            </div>
+            <div class="file-sub mono" id="setEffectiveDirs">Đang tải đường dẫn thư mục...</div>
           </div>
         </div>
       </section>
     </main>
   </div>
 
+  <div class="qr-modal" id="qrModal">
+    <div class="qr-modal-card">
+      <div class="qr-modal-box" id="qrModalBox"></div>
+      <div class="qr-modal-hint" id="qrModalUrl">Quét bằng Camera hoặc Zalo — Bấm ra ngoài để đóng</div>
+    </div>
+  </div>
   <div class="toast-container" id="toastContainer"></div>
   <script src="/shared/qrcode.js"></script>
   <script src="/desktop.js"></script>

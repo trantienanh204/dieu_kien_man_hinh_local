@@ -110,10 +110,45 @@ namespace NexLink.Core
             return ParseNotifications(RunAdbQuick(adbPath, arg, 3500));
         }
 
+        public static bool OpenPackageOnDevice(string adbPath, string serial, string packageName)
+        {
+            if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(packageName)) return false;
+            string safePkg = Regex.Replace(packageName, @"[^a-zA-Z0-9._]", "");
+            if (string.IsNullOrEmpty(safePkg)) return false;
+            string arg = (string.IsNullOrEmpty(serial) ? "" : ("-s \"" + serial + "\" ")) +
+                         "shell monkey -p " + safePkg + " -c android.intent.category.LAUNCHER 1";
+            string res = RunAdbQuick(adbPath, arg, 3000);
+            return res.IndexOf("Events injected: 1", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static string FixUtf8Mojibake(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return "";
+            // Detect typical UTF-8 bytes decoded as Windows-1252 / Latin-1 (e.g. "Ã¡", "â€”", "Ä‘")
+            if (input.IndexOf('Ã') < 0 && input.IndexOf("â€", StringComparison.Ordinal) < 0 &&
+                input.IndexOf('Ä') < 0 && input.IndexOf("á»", StringComparison.Ordinal) < 0 &&
+                input.IndexOf("áº", StringComparison.Ordinal) < 0)
+            {
+                return input;
+            }
+            try
+            {
+                Encoding cp1252 = Encoding.GetEncoding(1252);
+                byte[] raw = cp1252.GetBytes(input);
+                string decoded = Encoding.UTF8.GetString(raw);
+                if (!string.IsNullOrEmpty(decoded) && decoded.IndexOf('\uFFFD') < 0)
+                {
+                    return decoded;
+                }
+            }
+            catch { }
+            return input;
+        }
+
         private static string CleanField(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            string s = raw.Trim();
+            string s = FixUtf8Mojibake(raw.Trim());
             if (s.StartsWith("SpannableString (")) s = s.Substring("SpannableString (".Length);
             else if (s.StartsWith("String (")) s = s.Substring("String (".Length);
             if (s.EndsWith(")")) s = s.Substring(0, s.Length - 1);

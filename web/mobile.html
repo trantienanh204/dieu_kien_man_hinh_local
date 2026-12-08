@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="theme-color" content="#060a13" />
@@ -35,13 +35,28 @@
       </div>
     </header>
 
-    <button class="floating-pill" id="btnHudExpand" style="display:none;">⚡</button>
+    <button class="floating-pill" id="btnHudExpand" style="display:none;" title="Mở lại thanh điều khiển">⚡ Hiện HUD</button>
+
+    <div class="fs-hud-bar" id="fsHudBar" style="display:none;">
+      <span class="dot" id="fsWsDot"></span>
+      <span class="fs-stat" id="fsStatText">-- ms • 0 fps</span>
+      <button class="fs-btn" id="fsTrackpadBtn" title="Chế độ rê chuột">🖱️</button>
+      <button class="fs-btn" id="fsScrollBtn" title="Vuốt 1 ngón lăn chuột">🎡</button>
+      <button class="fs-btn" id="fsKbdBtn" title="Bàn phím">⌨️</button>
+      <button class="fs-btn" id="fsZoomBtn" title="Thu/Phóng">🔍</button>
+      <button class="fs-btn" id="fsHideBarBtn" title="Thu gọn thanh nổi">👁️</button>
+      <button class="fs-btn fs-exit" id="fsExitBtn">✕ Thoát Full</button>
+    </div>
 
     <main class="mode-stage">
       <!-- Mode 1: Remote Screen -->
       <section class="mode-view active" id="view-screen">
         <div class="canvas-wrap" id="screenWrap">
           <canvas id="pcCanvas"></canvas>
+          <div class="remote-cursor" id="remoteCursor" style="display:none;">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 2 L19 13 L12 14.5 L15.5 21 L13 22 L9.5 15.5 L4 19 Z" fill="#ffffff" stroke="#00e5ff" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="edge-scroll-strip" id="edgeScrollStrip" title="Vuốt lên/xuống để lăn chuột PC"><span>⇅</span></div>
           <div class="touch-ripple" id="touchRipple"></div>
         </div>
         <div class="screen-toolbar" id="screenToolbar">
@@ -49,14 +64,40 @@
           <button class="t-btn" id="btnFollowCursor">🎯 Theo chuột</button>
           <button class="t-btn" id="btnFocusWindow">🪟 1 Cửa sổ</button>
           <button class="t-btn" id="btnOnScreenTrackpad">🖱️ Rê chuột</button>
+          <button class="t-btn" id="btnScrollMode">🎡 Cuộn</button>
           <button class="t-btn" id="btnToggleAudio">🔊 Loa PC</button>
           <button class="t-btn" id="btnVoiceCmd">🎙️ Nói</button>
           <button class="t-btn" id="btnQuickOcr">🧠 Quét chữ</button>
+          <button class="t-btn" id="btnMobileAiCopilot">🤖 AI PC</button>
           <button class="t-btn" id="btnToggleKeyboard">⌨️ Phím</button>
           <button class="t-btn" id="btnDragMode">✋ Kéo: Tắt</button>
           <button class="t-btn" id="btnRightClickQuick">Chuột phải</button>
+          <button class="t-btn" id="btnTableSetup">📐 Bàn &amp; Màn phụ</button>
           <button class="t-btn" id="btnSwitchMonitor">🖥️ Đổi MH</button>
           <button class="t-btn" id="btnMobileFullscreen">⛶ Full</button>
+        </div>
+        <div class="kbd-drawer" id="tableProfileDrawer" style="display:none; padding:10px 12px; gap:8px; flex-direction:column;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span style="font-size:12px; font-weight:700; color:#e2e8f0;" id="mobExtendStatusText">Chế độ: 🪞 Chiếu bản sao</span>
+            <div style="display:flex; gap:5px; flex-wrap:wrap;">
+              <button class="k-btn" id="btnMobMirror">🪞 Bản sao</button>
+              <button class="k-btn" id="btnMobExtend">🖥️+ Màn phụ</button>
+              <button class="k-btn" id="btnMobStopExtend" style="color:#fca5a5;">⏹ Ngừng màn phụ</button>
+            </div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="k-btn" id="btnMobShuttle">🚀 Đưa/Ghim cửa sổ</button>
+            <button class="k-btn" id="btnMobRescue">🛟 Cứu hộ về Laptop</button>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; border-top:1px solid rgba(148,163,184,0.18); padding-top:6px;">
+            <span style="font-size:11px; color:#94a3b8;">Nhớ tư thế bàn:</span>
+            <button class="t-btn" data-ori="portrait">📱 Dọc</button>
+            <button class="t-btn" data-ori="landscape">📲 Ngang</button>
+            <button class="t-btn" data-side="left">⬅️ Trái</button>
+            <button class="t-btn" data-side="right">➡️ Phải</button>
+            <button class="t-btn" data-read="fit">🔍 Vừa</button>
+            <button class="t-btn" data-read="large_text">📖 Chữ lớn</button>
+          </div>
         </div>
         <div class="kbd-drawer" id="kbdDrawer" style="display:none;">
           <div class="kbd-row">
@@ -196,6 +237,12 @@
             <button class="m-btn m-btn-glass" id="btnCastCamFront">🤳 Camera Trước</button>
             <button class="m-btn m-btn-danger" id="btnCastStop" style="display:none;">⏹ Dừng chiếu</button>
           </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin:10px 0;">
+            <button class="t-btn" data-studio-mode="screen">🖥️ Chỉ màn hình</button>
+            <button class="t-btn" data-studio-mode="cam">📷 Chỉ camera</button>
+            <button class="t-btn active" data-studio-mode="both">🎬 Cả hai</button>
+            <button class="t-btn" id="btnMobileReplay30s" style="margin-left:auto;">⏪ Lưu 30s</button>
+          </div>
           <div class="cast-preview-wrap">
             <video id="castVideo" autoplay playsinline muted></video>
             <canvas id="castCanvas" hidden></canvas>
@@ -247,6 +294,32 @@
       <button class="dock-btn" data-mode="files">📂<span>Files</span></button>
       <button class="dock-btn" data-mode="clip">📋<span>Clip</span></button>
     </nav>
+  </div>
+
+  <div class="ai-overlay" id="aiCopilotOverlay" style="display:none;">
+    <div class="ai-card">
+      <div class="deck-head-row" style="margin-bottom:8px;">
+        <strong>🤖 Trợ lý AI Co-Pilot (Đọc &amp; Phân tích màn hình PC)</strong>
+        <button class="icon-btn" id="btnAiCopilotClose">✕</button>
+      </div>
+      <div class="kbd-input-row" style="margin-bottom:8px;">
+        <input type="text" id="aiCopilotQ" class="m-input" placeholder="Câu hỏi (bỏ trống = tự tóm tắt / sửa lỗi)..." />
+        <button class="m-btn m-btn-primary" id="btnAiCopilotRun" style="padding:8px 12px;">Hỏi</button>
+      </div>
+      <div class="upload-status" id="aiCopilotStatus" style="margin:0 0 6px;">Sẵn sàng phân tích màn hình PC qua Windows OCR + Ollama.</div>
+      <textarea id="aiCopilotResult" class="m-textarea" style="height:170px; margin-bottom:8px;" readonly placeholder="Kết quả từ AI sẽ hiện ở đây..."></textarea>
+      <div class="cast-actions" style="margin:0;">
+        <button class="m-btn m-btn-glass" id="btnAiCopilotCopy">📋 Copy</button>
+        <button class="m-btn m-btn-primary" id="btnAiCopilotType">⌨️ Gõ vào PC</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="tp-overlay" id="teleprompterOverlay" style="display:none;">
+    <button class="floating-pill" id="teleprompterClose" style="top:12px; bottom:auto; right:12px; opacity:0.9;">✕ Đóng nhắc chữ</button>
+    <div class="tp-scroll-box" id="teleprompterBox">
+      <div class="tp-scroll-text" id="teleprompterBody"></div>
+    </div>
   </div>
 
   <div class="m-toast" id="mToast"></div>

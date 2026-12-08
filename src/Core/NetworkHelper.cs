@@ -45,6 +45,9 @@ namespace NexLink.Core
 
                         string kind = "LAN";
                         if (desc.Contains("tailscale") || name.IndexOf("tailscale", StringComparison.OrdinalIgnoreCase) >= 0 || ipStr.StartsWith("100.")) kind = "Tailscale";
+                        else if (desc.Contains("radmin") || name.IndexOf("radmin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 desc.Contains("zerotier") || name.IndexOf("zerotier", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 desc.Contains("wireguard") || name.IndexOf("wireguard", StringComparison.OrdinalIgnoreCase) >= 0) kind = "VPN";
                         else if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) kind = "Wi-Fi";
                         else if (desc.Contains("vmware") || desc.Contains("vbox") || desc.Contains("hyper-v") || desc.Contains("wsl")) kind = "Virtual";
 
@@ -78,6 +81,7 @@ namespace NexLink.Core
             int score = 0;
             if (opt.Kind == "Wi-Fi") score += 100;
             else if (opt.Kind == "Tailscale") score += 85;
+            else if (opt.Kind == "VPN") score += 84;
             else if (opt.Kind == "LAN") score += 70;
             else if (opt.Kind == "Virtual") score += 10;
 
@@ -85,6 +89,43 @@ namespace NexLink.Core
             else if (opt.Ip.StartsWith("10.")) score += 15;
             else if (opt.Ip.StartsWith("172.")) score += 5;
             return score;
+        }
+
+        /// <summary>
+        /// Returns active Wi-Fi default gateway IPs (e.g. phone IP when phone is Mobile Hotspot).
+        /// </summary>
+        public static List<string> GetWifiGateways()
+        {
+            List<string> gateways = new List<string>();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null || props.GatewayAddresses == null) continue;
+                    for (int g = 0; g < props.GatewayAddresses.Count; g++)
+                    {
+                        IPAddress gw = props.GatewayAddresses[g].Address;
+                        if (gw == null || gw.AddressFamily != AddressFamily.InterNetwork) continue;
+                        string ipStr = gw.ToString();
+                        if (ipStr != "0.0.0.0" && !IsCommonHomeRouterIp(ipStr) && !gateways.Contains(ipStr))
+                        {
+                            gateways.Add(ipStr);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return gateways;
+        }
+
+        public static bool IsCommonHomeRouterIp(string ip)
+        {
+            return ip == "192.168.1.1" || ip == "192.168.0.1";
         }
     }
 }

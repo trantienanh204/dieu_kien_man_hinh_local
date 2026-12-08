@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -23,10 +24,13 @@ namespace NexLink.Net
         public bool WantsStream { get; set; }
         public bool WantsAudio { get; set; }
         public bool IsReadOnly { get; set; }
+        public bool IsAuthenticated { get; set; }
+        public bool IsAdminLocal { get; set; }
         public bool IsClosed { get; set; }
         public long BytesSent { get; set; }
         public long FramesSent { get; set; }
         public HashSet<ushort> HeldKeys { get; set; }
+        public HashSet<string> HeldMouseButtons { get; set; }
         internal Stream NetStream { get; set; }
         internal object WriteLock { get; set; }
     }
@@ -64,7 +68,7 @@ namespace NexLink.Net
         {
             HttpResponseData r = new HttpResponseData();
             r.StatusCode = code;
-            r.StatusText = code == 200 ? "OK" : (code == 401 ? "Unauthorized" : (code == 404 ? "Not Found" : "Error"));
+            r.StatusText = code == 200 ? "OK" : (code == 400 ? "Bad Request" : (code == 401 ? "Unauthorized" : (code == 403 ? "Forbidden" : (code == 413 ? "Payload Too Large" : (code == 429 ? "Too Many Requests" : (code == 501 ? "Not Implemented" : (code == 503 ? "Service Unavailable" : (code == 404 ? "Not Found" : "Error"))))))));
             r.ContentType = "application/json; charset=utf-8";
             r.Body = Encoding.UTF8.GetBytes(Protocol.ToJson(obj));
             return r;
@@ -81,6 +85,7 @@ namespace NexLink.Net
         }
     }
 
+    public delegate bool HttpPreCheckHandler(HttpRequestData headerOnlyReq, out int maxBodyBytes, out HttpResponseData rejectResponse);
     public delegate HttpResponseData HttpRouteHandler(HttpRequestData req);
     public delegate bool HttpStreamHandler(HttpRequestData req, Stream stream);
     public delegate void WsConnectedHandler(WsClient client, HttpRequestData req);
@@ -94,6 +99,11 @@ namespace NexLink.Net
     public class HttpWebSocketServer
     {
         private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+        private const int MAX_CONCURRENT_HTTP = 64;
+        private const int MAX_CONCURRENT_WS = 32;
+        private const int MAX_CONCURRENT_CONNECTIONS = 128;
+        private const int HEADER_STEP_READ_TIMEOUT_MS = 4000;
+        private const int HEADER_TOTAL_TIMEOUT_MS = 10000;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
@@ -104,9 +114,12 @@ namespace NexLink.Net
         private TcpListener _httpsListener;
         private X509Certificate2 _tlsCert;
         private volatile bool _running;
+        private int _activeConnections = 0;
+        private int _activeHttpWorkers = 0;
         private readonly object _clientsLock = new object();
         private readonly List<WsClient> _clients = new List<WsClient>();
 
+        public HttpPreCheckHandler OnHttpPreCheck { get; set; }
         public HttpRouteHandler OnHttpRequest { get; set; }
         public HttpStreamHandler OnHttpStream { get; set; }
         public WsConnectedHandler OnWsConnected { get; set; }
@@ -173,6 +186,18 @@ namespace NexLink.Net
             }
             _httpsListener = null;
             return false;
+        }
+
+        public void StopHttps()
+        {
+            TcpListener listener = _httpsListener;
+            _httpsListener = null;
+            _httpsPort = 0;
+            try
+            {
+                if (listener != null) listener.Stop();
+            }
+            catch { }
         }
 
         public static bool IsPortAvailable(int port)
@@ -262,7 +287,7 @@ namespace NexLink.Net
             for (int i = 0; i < targets.Count; i++)
             {
                 WsClient c = targets[i];
-                if (!c.IsClosed && string.Equals(c.Role, "mobile", StringComparison.OrdinalIgnoreCase))
+                if (!c.IsClosed && !c.IsAdminLocal)
                 {
                     try { SendText(c, "{\"type\":\"kicked\",\"reason\":\"Ngắt toàn bộ thiết bị & Đổi PIN\"}"); } catch { }
                     c.IsClosed = true;
@@ -280,11 +305,24 @@ namespace NexLink.Net
             for (int i = 0; i < targets.Count; i++)
             {
                 WsClient c = targets[i];
-                if (c.IsClosed) continue;
+                if (c.IsClosed || !c.IsAuthenticated) continue;
                 if (!string.IsNullOrEmpty(roleFilter) && !string.Equals(c.Role, roleFilter, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
+                SendWsFrame(c, 0x01, payload);
+            }
+        }
+
+        public void BroadcastAdminText(string jsonText)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(jsonText ?? "");
+            List<WsClient> targets = GetClientsSnapshot();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                WsClient c = targets[i];
+                if (c.IsClosed || !c.IsAuthenticated || !c.IsAdminLocal) continue;
+                if (!string.Equals(c.Role, "desktop", StringComparison.OrdinalIgnoreCase)) continue;
                 SendWsFrame(c, 0x01, payload);
             }
         }
@@ -296,7 +334,7 @@ namespace NexLink.Net
             for (int i = 0; i < targets.Count; i++)
             {
                 WsClient c = targets[i];
-                if (c.IsClosed) continue;
+                if (c.IsClosed || !c.IsAuthenticated) continue;
                 if (!string.IsNullOrEmpty(roleFilter) && !string.Equals(c.Role, roleFilter, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -317,7 +355,7 @@ namespace NexLink.Net
             for (int i = 0; i < targets.Count; i++)
             {
                 WsClient c = targets[i];
-                if (c.IsClosed || !c.WantsAudio) continue;
+                if (c.IsClosed || !c.IsAuthenticated || !c.WantsAudio) continue;
                 if (!string.Equals(c.Role, "mobile", StringComparison.OrdinalIgnoreCase)) continue;
                 SendWsFrame(c, 0x02, data);
             }
@@ -343,12 +381,27 @@ namespace NexLink.Net
                 {
                     TcpClient tcp = listener.AcceptTcpClient();
                     try { SetHandleInformation(tcp.Client.Handle, HANDLE_FLAG_INHERIT, 0); } catch { }
+                    int conns = Interlocked.Increment(ref _activeConnections);
+                    if (conns > MAX_CONCURRENT_CONNECTIONS)
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                        try { tcp.Close(); } catch { }
+                        continue;
+                    }
                     tcp.NoDelay = true;
-                    tcp.ReceiveTimeout = 60000;
+                    tcp.ReceiveTimeout = HEADER_STEP_READ_TIMEOUT_MS;
                     tcp.SendTimeout = 15000;
-                    Thread clientThread = new Thread(delegate() { HandleConnection(tcp, useTls); });
-                    clientThread.IsBackground = true;
-                    clientThread.Start();
+                    try
+                    {
+                        Thread clientThread = new Thread(delegate() { HandleConnection(tcp, useTls); });
+                        clientThread.IsBackground = true;
+                        clientThread.Start();
+                    }
+                    catch
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                        try { tcp.Close(); } catch { }
+                    }
                 }
                 catch
                 {
@@ -366,10 +419,13 @@ namespace NexLink.Net
                 IPEndPoint ep = tcp.Client.RemoteEndPoint as IPEndPoint;
                 if (ep != null) remoteIp = ep.Address.ToString();
 
+                Stopwatch headerTimer = Stopwatch.StartNew();
                 NetworkStream netStream = tcp.GetStream();
+                netStream.ReadTimeout = HEADER_STEP_READ_TIMEOUT_MS;
                 if (useTls && _tlsCert != null)
                 {
                     SslStream ssl = new SslStream(netStream, false);
+                    ssl.ReadTimeout = HEADER_STEP_READ_TIMEOUT_MS;
                     ssl.AuthenticateAsServer(_tlsCert, false, SslProtocols.Tls12 | SslProtocols.Tls11 | SslProtocols.Tls, false);
                     stream = ssl;
                 }
@@ -378,12 +434,20 @@ namespace NexLink.Net
                     stream = netStream;
                 }
 
-                HttpRequestData req = ReadHttpRequest(stream, remoteIp);
+                HttpRequestData req = ReadHttpHeaders(stream, remoteIp, headerTimer, HEADER_TOTAL_TIMEOUT_MS);
                 if (req == null)
                 {
                     tcp.Close();
                     return;
                 }
+
+                // Restore normal read timeout now that headers completed within deadline
+                try
+                {
+                    tcp.ReceiveTimeout = 60000;
+                    stream.ReadTimeout = 60000;
+                }
+                catch { }
 
                 string upgrade;
                 if (req.Headers.TryGetValue("upgrade", out upgrade) &&
@@ -393,28 +457,124 @@ namespace NexLink.Net
                     return;
                 }
 
-                if (OnHttpStream != null && OnHttpStream(req, stream))
+                int activeHttp = Interlocked.Increment(ref _activeHttpWorkers);
+                try
                 {
-                    tcp.Close();
-                    return;
-                }
+                    if (activeHttp > MAX_CONCURRENT_HTTP)
+                    {
+                        RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(503, new Dictionary<string, object> { { "ok", false }, { "error", "Server busy — too many concurrent requests" } }));
+                        return;
+                    }
 
-                HttpResponseData resp = OnHttpRequest != null
-                    ? OnHttpRequest(req)
-                    : HttpResponseData.Text(404, "Not Found", "text/plain");
-                WriteHttpResponse(stream, resp);
-                stream.Flush();
-                tcp.Close();
+                    int maxBodyBytes = 1024 * 1024;
+                    if (OnHttpPreCheck != null)
+                    {
+                        HttpResponseData rejectResp;
+                        if (!OnHttpPreCheck(req, out maxBodyBytes, out rejectResp))
+                        {
+                            RejectAndCloseCleanly(tcp, stream, rejectResp ?? HttpResponseData.Json(403, new Dictionary<string, object> { { "ok", false }, { "error", "Forbidden" } }));
+                            return;
+                        }
+                    }
+
+                    string teStr;
+                    if (req.Headers.TryGetValue("transfer-encoding", out teStr) &&
+                        !string.IsNullOrEmpty(teStr) &&
+                        !string.Equals(teStr.Trim(), "identity", StringComparison.OrdinalIgnoreCase))
+                    {
+                        RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(501, new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "Transfer-Encoding not supported" }
+                        }));
+                        return;
+                    }
+
+                    long contentLen = 0;
+                    string clStr;
+                    if (req.Headers.TryGetValue("content-length", out clStr))
+                    {
+                        if (!long.TryParse(clStr, out contentLen) || contentLen < 0)
+                        {
+                            RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "Invalid Content-Length" } }));
+                            return;
+                        }
+                    }
+
+                    if (contentLen > maxBodyBytes)
+                    {
+                        RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(413, new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "Payload exceeds limit (" + maxBodyBytes + " bytes)" }
+                        }));
+                        return;
+                    }
+
+                    if (contentLen > 0)
+                    {
+                        byte[] exactBody = ReadExact(stream, (int)contentLen);
+                        if (exactBody == null)
+                        {
+                            RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(400, new Dictionary<string, object>
+                            {
+                                { "ok", false },
+                                { "error", "Incomplete request body" }
+                            }));
+                            return;
+                        }
+                        req.Body = exactBody;
+                    }
+                    else
+                    {
+                        req.Body = new byte[0];
+                    }
+
+                    if (OnHttpStream != null && OnHttpStream(req, stream))
+                    {
+                        tcp.Close();
+                        return;
+                    }
+
+                    HttpResponseData resp = OnHttpRequest != null
+                        ? OnHttpRequest(req)
+                        : HttpResponseData.Text(404, "Not Found", "text/plain");
+                    WriteHttpResponse(stream, resp);
+                    stream.Flush();
+                    tcp.Close();
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeHttpWorkers);
+                }
             }
             catch
             {
                 try { if (stream != null) stream.Close(); } catch { }
                 try { tcp.Close(); } catch { }
             }
+            finally
+            {
+                Interlocked.Decrement(ref _activeConnections);
+            }
         }
 
         private void HandleWebSocket(TcpClient tcp, Stream stream, HttpRequestData req)
         {
+            int wsCount;
+            lock (_clientsLock) { wsCount = _clients.Count; }
+            if (wsCount >= MAX_CONCURRENT_WS)
+            {
+                RejectAndCloseCleanly(tcp, stream, HttpResponseData.Json(503, new Dictionary<string, object> { { "ok", false }, { "error", "Too many WebSocket connections" } }));
+                return;
+            }
+            if (!IsSameOriginRequest(req))
+            {
+                WriteHttpResponse(stream, HttpResponseData.Text(403, "Cross-origin WebSocket rejected", "text/plain"));
+                tcp.Close();
+                return;
+            }
+
             string wsKey;
             if (!req.Headers.TryGetValue("sec-websocket-key", out wsKey) || string.IsNullOrEmpty(wsKey))
             {
@@ -457,20 +617,31 @@ namespace NexLink.Net
                 RemoteIp = req.RemoteIp,
                 ConnectedAtUtc = DateTime.UtcNow,
                 WantsStream = string.Equals(role, "mobile", StringComparison.OrdinalIgnoreCase),
+                IsAuthenticated = false,
+                IsAdminLocal = false,
                 IsClosed = false,
                 HeldKeys = new HashSet<ushort>(),
+                HeldMouseButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 NetStream = stream,
                 WriteLock = new object()
             };
 
-            lock (_clientsLock)
-            {
-                _clients.Add(client);
-            }
-
             if (OnWsConnected != null)
             {
                 OnWsConnected(client, req);
+            }
+
+            if (client.IsClosed || !client.IsAuthenticated)
+            {
+                client.IsClosed = true;
+                try { stream.Close(); } catch { }
+                try { tcp.Close(); } catch { }
+                return;
+            }
+
+            lock (_clientsLock)
+            {
+                _clients.Add(client);
             }
 
             try
@@ -569,6 +740,12 @@ namespace NexLink.Net
                 {
                     if (fragmented != null)
                     {
+                        if (fragmented.Length + payload.Length > 32L * 1024 * 1024)
+                        {
+                            fragmented.Dispose();
+                            fragmented = null;
+                            break;
+                        }
                         fragmented.Write(payload, 0, payload.Length);
                         if (fin)
                         {
@@ -583,6 +760,15 @@ namespace NexLink.Net
 
                 if (!fin)
                 {
+                    if (fragmented != null)
+                    {
+                        fragmented.Dispose();
+                        fragmented = null;
+                    }
+                    if (payload.Length > 32 * 1024 * 1024)
+                    {
+                        break;
+                    }
                     fragmentedOpcode = opcode;
                     fragmented = new MemoryStream();
                     fragmented.Write(payload, 0, payload.Length);
@@ -678,15 +864,22 @@ namespace NexLink.Net
             }
         }
 
-        private static HttpRequestData ReadHttpRequest(Stream stream, string remoteIp)
+        private static HttpRequestData ReadHttpHeaders(Stream stream, string remoteIp, Stopwatch headerTimer, int maxTotalMs)
         {
             MemoryStream headerBuf = new MemoryStream();
             byte[] one = new byte[1];
             int match = 0;
             while (headerBuf.Length < 65536)
             {
+                int remaining = maxTotalMs - (int)headerTimer.ElapsedMilliseconds;
+                if (remaining <= 0) return null;
+                if (remaining < HEADER_STEP_READ_TIMEOUT_MS)
+                {
+                    try { stream.ReadTimeout = Math.Max(50, remaining); } catch { }
+                }
                 int r = stream.Read(one, 0, 1);
                 if (r <= 0) return null;
+                if (headerTimer.ElapsedMilliseconds > maxTotalMs) return null;
                 headerBuf.WriteByte(one[0]);
                 byte b = one[0];
                 if ((match == 0 && b == '\r') ||
@@ -702,6 +895,7 @@ namespace NexLink.Net
                     match = (b == '\r') ? 1 : 0;
                 }
             }
+            if (match != 4) return null;
 
             string headerText = Encoding.ASCII.GetString(headerBuf.ToArray());
             string[] lines = headerText.Split(new string[] { "\r\n" }, StringSplitOptions.None);
@@ -743,22 +937,7 @@ namespace NexLink.Net
                 }
             }
 
-            int contentLen = 0;
-            string clStr;
-            if (req.Headers.TryGetValue("content-length", out clStr))
-            {
-                int.TryParse(clStr, out contentLen);
-            }
-
-            if (contentLen > 0 && contentLen <= 128 * 1024 * 1024)
-            {
-                req.Body = ReadExact(stream, contentLen) ?? new byte[0];
-            }
-            else
-            {
-                req.Body = new byte[0];
-            }
-
+            req.Body = new byte[0];
             return req;
         }
 
@@ -797,6 +976,46 @@ namespace NexLink.Net
             return buf;
         }
 
+        public static bool IsSameOriginRequest(HttpRequestData req)
+        {
+            if (req == null || req.Headers == null) return true;
+            string sfs;
+            if (req.Headers.TryGetValue("sec-fetch-site", out sfs) &&
+                string.Equals(sfs, "cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string origin;
+            if (!req.Headers.TryGetValue("origin", out origin) || string.IsNullOrEmpty(origin))
+            {
+                return true;
+            }
+            if (string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            Uri oriUri;
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out oriUri))
+            {
+                return false;
+            }
+
+            string hostHeader;
+            if (!req.Headers.TryGetValue("host", out hostHeader) || string.IsNullOrEmpty(hostHeader))
+            {
+                return false;
+            }
+            string expectedHost = hostHeader.Trim();
+            int colon = expectedHost.LastIndexOf(':');
+            if (colon > 0 && !expectedHost.EndsWith("]"))
+            {
+                expectedHost = expectedHost.Substring(0, colon);
+            }
+            return string.Equals(oriUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void WriteHttpResponse(Stream stream, HttpResponseData resp)
         {
             if (resp == null) resp = new HttpResponseData();
@@ -805,9 +1024,9 @@ namespace NexLink.Net
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", resp.StatusCode, resp.StatusText ?? "OK");
             sb.AppendFormat("Content-Type: {0}\r\n", resp.ContentType ?? "application/octet-stream");
             sb.AppendFormat("Content-Length: {0}\r\n", body.Length);
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
-            sb.Append("Access-Control-Allow-Headers: Content-Type, X-NexLink-Pin\r\n");
-            sb.Append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
+            sb.Append("X-Content-Type-Options: nosniff\r\n");
+            sb.Append("X-Frame-Options: SAMEORIGIN\r\n");
+            sb.Append("Referrer-Policy: no-referrer\r\n");
             sb.Append("Connection: close\r\n");
             if (resp.ExtraHeaders != null)
             {
@@ -823,6 +1042,25 @@ namespace NexLink.Net
             {
                 stream.Write(body, 0, body.Length);
             }
+        }
+
+        private static void RejectAndCloseCleanly(TcpClient tcp, Stream stream, HttpResponseData resp)
+        {
+            try
+            {
+                WriteHttpResponse(stream, resp);
+                stream.Flush();
+            }
+            catch { }
+            try
+            {
+                // Half-close write side first so the client reads the rejection status cleanly
+                // before the socket is closed without draining an untrusted request body.
+                if (tcp != null && tcp.Client != null) tcp.Client.Shutdown(SocketShutdown.Send);
+            }
+            catch { }
+            try { Thread.Sleep(20); } catch { }
+            try { if (tcp != null) tcp.Close(); } catch { }
         }
     }
 }

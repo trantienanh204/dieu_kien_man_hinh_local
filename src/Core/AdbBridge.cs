@@ -38,8 +38,10 @@ namespace NexLink.Core
         public string AdbPath { get; set; }
         public bool ScrcpyAvailable { get; set; }
         public string ScrcpyPath { get; set; }
+        public bool UsbReverseActive { get; set; }
         public List<AdbDeviceInfo> Devices { get; set; }
         public List<AdbMdnsService> MdnsServices { get; set; }
+        public List<string> HotspotGateways { get; set; }
         public string UsbDiagnostic { get; set; }
         public bool MirrorRunning { get; set; }
         public bool WebStreamRunning { get; set; }
@@ -128,6 +130,20 @@ namespace NexLink.Core
             }
 
             string usbDiag = devices.Count == 0 ? DetectUsbAdbDriverIssue() : "";
+            List<string> hotspotGateways = NetworkHelper.GetWifiGateways();
+            bool usbReverseActive = false;
+            if (!string.IsNullOrEmpty(adbPath))
+            {
+                for (int i = 0; i < devices.Count; i++)
+                {
+                    if (devices[i].Transport == "USB" && devices[i].State == "device")
+                    {
+                        string revList = RunCommand(adbPath, SerialArg(devices[i].Serial) + "reverse --list", 1500);
+                        if (revList.IndexOf("tcp:", StringComparison.OrdinalIgnoreCase) >= 0) usbReverseActive = true;
+                        break;
+                    }
+                }
+            }
 
             bool mirrorRunning = _scrcpyProcess != null && !_scrcpyProcess.HasExited;
             return new AdbStatusSnapshot
@@ -136,8 +152,10 @@ namespace NexLink.Core
                 AdbPath = adbPath ?? "",
                 ScrcpyAvailable = !string.IsNullOrEmpty(scrcpyPath),
                 ScrcpyPath = scrcpyPath ?? "",
+                UsbReverseActive = usbReverseActive,
                 Devices = devices,
                 MdnsServices = mdns,
+                HotspotGateways = hotspotGateways,
                 UsbDiagnostic = usbDiag,
                 MirrorRunning = mirrorRunning,
                 WebStreamRunning = _webStreamRunning,
@@ -491,13 +509,99 @@ namespace NexLink.Core
             return sz;
         }
 
+        public string EnableUsbReverse(string serial, int httpPort, int httpsPort, out bool ok)
+        {
+            ok = false;
+            string adbPath = FindExecutable("adb.exe");
+            if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
+            string r1 = RunCommand(adbPath, SerialArg(serial) + string.Format("reverse tcp:{0} tcp:{0}", httpPort), 4000);
+            if (httpsPort > 0)
+            {
+                RunCommand(adbPath, SerialArg(serial) + string.Format("reverse tcp:{0} tcp:{0}", httpsPort), 3000);
+            }
+            string listOut = RunCommand(adbPath, SerialArg(serial) + "reverse --list", 2500);
+            ok = listOut.IndexOf("tcp:" + httpPort, StringComparison.OrdinalIgnoreCase) >= 0;
+            _lastMessage = ok
+                ? string.Format("Đã mở cầu nối USB 1ms! Trên ĐT mở: http://127.0.0.1:{0}/mobile", httpPort)
+                : ("Không bật được USB reverse: " + r1.Trim());
+            return _lastMessage;
+        }
+
+        public string GetNewestPhoneMediaPath(string adbPath, string serial)
+        {
+            if (string.IsNullOrEmpty(adbPath)) return "";
+            string cmd = SerialArg(serial) + "shell \"ls -1t /sdcard/Pictures/Screenshots /sdcard/DCIM/Camera 2>/dev/null | head -n 5\"";
+            string outStr = RunCommand(adbPath, "shell ls -1t /sdcard/Pictures/Screenshots 2>/dev/null", 2500);
+            string pick = PickNewestImageFile("/sdcard/Pictures/Screenshots", outStr);
+            if (!string.IsNullOrEmpty(pick)) return pick;
+            string camStr = RunCommand(adbPath, SerialArg(serial) + "shell ls -1t /sdcard/DCIM/Camera 2>/dev/null", 2500);
+            return PickNewestImageFile("/sdcard/DCIM/Camera", camStr);
+        }
+
+        public static string PickNewestImageFile(string dir, string lsOutput)
+        {
+            if (string.IsNullOrEmpty(lsOutput)) return "";
+            string[] lines = lsOutput.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length && i < 6; i++)
+            {
+                string f = lines[i].Trim();
+                if (f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                    f.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                    f.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                {
+                    return dir.TrimEnd('/') + "/" + f;
+                }
+            }
+            return "";
+        }
+
+        public byte[] PullFileBytes(string adbPath, string serial, string remotePath)
+        {
+            if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(remotePath)) return null;
+            string tmp = Path.Combine(Path.GetTempPath(), "nexlink_pull_" + Guid.NewGuid().ToString("N") + Path.GetExtension(remotePath));
+            try
+            {
+                RunCommand(adbPath, SerialArg(serial) + string.Format("pull \"{0}\" \"{1}\"", remotePath.Replace("\"", ""), tmp), 8000);
+                if (File.Exists(tmp))
+                {
+                    FileInfo fi = new FileInfo(tmp);
+                    if (fi.Length > 32 && fi.Length <= 12 * 1024 * 1024)
+                    {
+                        return File.ReadAllBytes(tmp);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+            return null;
+        }
+
         public string EnableWirelessAdb(string serial)
         {
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
             string res = RunCommand(adbPath, SerialArg(serial) + "tcpip 5555", 5000);
-            _lastMessage = res.Trim();
+            string trimmed = res.Trim();
+            if (trimmed.IndexOf("restarting in TCP mode", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                List<string> gws = NetworkHelper.GetWifiGateways();
+                string gwHint = gws.Count > 0 ? (" Nếu ĐT đang phát Hotspot, bấm kết nối " + gws[0] + ":5555!") : "";
+                _lastMessage = "Đã mở cổng ADB 5555 thành công! Giờ có thể rút cáp USB." + gwHint;
+            }
+            else
+            {
+                _lastMessage = trimmed;
+            }
             return _lastMessage;
+        }
+
+        public static void OpenUsbDriverTools()
+        {
+            try { Process.Start("explorer.exe", "ms-settings:windowsupdate-optionalupdates"); } catch { }
+            try { Process.Start("devmgmt.msc"); } catch { }
         }
 
         public string ConnectWirelessAdb(string hostPort, out bool ok)

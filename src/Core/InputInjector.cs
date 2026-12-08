@@ -180,6 +180,54 @@ namespace NexLink.Core
             SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        public static string NormalizeMouseButton(string button)
+        {
+            if (string.Equals(button, "right", StringComparison.OrdinalIgnoreCase)) return "right";
+            if (string.Equals(button, "middle", StringComparison.OrdinalIgnoreCase)) return "middle";
+            return "left";
+        }
+
+        public static void TrackMouseButtonState(HashSet<string> heldButtons, string button, string action)
+        {
+            if (heldButtons == null) return;
+            string norm = NormalizeMouseButton(button);
+            lock (heldButtons)
+            {
+                if (string.Equals(action, "down", StringComparison.OrdinalIgnoreCase))
+                {
+                    heldButtons.Add(norm);
+                }
+                else
+                {
+                    heldButtons.Remove(norm);
+                }
+            }
+        }
+
+        public static void MouseButtonTracked(HashSet<string> heldButtons, string button, string action)
+        {
+            string norm = NormalizeMouseButton(button);
+            TrackMouseButtonState(heldButtons, norm, action);
+            MouseButton(norm, action);
+        }
+
+        public static int ReleaseAllMouseButtons(HashSet<string> heldButtons)
+        {
+            if (heldButtons == null) return 0;
+            List<string> toRelease;
+            lock (heldButtons)
+            {
+                if (heldButtons.Count == 0) return 0;
+                toRelease = new List<string>(heldButtons);
+                heldButtons.Clear();
+            }
+            for (int i = 0; i < toRelease.Count; i++)
+            {
+                MouseButton(toRelease[i], "up");
+            }
+            return toRelease.Count;
+        }
+
         public static void MouseButton(string button, string action)
         {
             uint downFlag = MOUSEEVENTF_LEFTDOWN;

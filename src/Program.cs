@@ -54,6 +54,26 @@ namespace NexLink
             string webDir = ResolveWebDir(baseDir);
             string dataDir = Path.Combine(baseDir, "data");
 
+            AppSettingsManager preSettings = new AppSettingsManager(dataDir);
+            AppSettingsData preCfg = preSettings.GetSnapshot();
+            bool explicitPortArg = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if ((args[i] ?? "").StartsWith("--port=", StringComparison.OrdinalIgnoreCase)) explicitPortArg = true;
+            }
+            if (!explicitPortArg && preCfg.HttpPort > 1023 && preCfg.HttpPort <= 65530)
+            {
+                port = preCfg.HttpPort;
+            }
+            if (preCfg.SilentTrayStartup)
+            {
+                noBrowser = true;
+            }
+            if (string.IsNullOrEmpty(pin) && preCfg.KeepFixedPin && !string.IsNullOrEmpty(preCfg.FixedPin))
+            {
+                pin = preCfg.FixedPin;
+            }
+
             if (!HttpWebSocketServer.IsPortAvailable(port))
             {
                 if (IsExistingNexLinkAlive(port))
