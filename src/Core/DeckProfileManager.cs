@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
-using NexLink.Net;
 
 namespace NexLink.Core
 {
@@ -16,16 +15,16 @@ namespace NexLink.Core
         public string Accent { get; set; }
         public string ActionType { get; set; } // macro | combo | text | url | app
         public string ActionValue { get; set; }
+
+        internal DeckButtonItem Copy() { return (DeckButtonItem)MemberwiseClone(); }
     }
 
-    /// <summary>
-    /// Manages persistent customizable Stream Deck buttons organized by app profile.
-    /// </summary>
     public class DeckProfileManager
     {
         private readonly string _filePath;
         private readonly object _lock = new object();
         private List<DeckButtonItem> _buttons;
+        private bool _preserveOriginal;
 
         public DeckProfileManager(string dataDir)
         {
@@ -38,7 +37,7 @@ namespace NexLink.Core
         {
             lock (_lock)
             {
-                return new List<DeckButtonItem>(_buttons);
+                return _buttons.ConvertAll(button => button.Copy());
             }
         }
 
@@ -60,10 +59,10 @@ namespace NexLink.Core
                 {
                     if (_buttons[i].Id == item.Id) { idx = i; break; }
                 }
-                if (idx >= 0) _buttons[idx] = item;
-                else _buttons.Add(item);
-
-                SaveUnsafe();
+                var next = new List<DeckButtonItem>(_buttons);
+                if (idx >= 0) next[idx] = item.Copy();
+                else next.Add(item.Copy());
+                SaveUnsafe(next);
                 return item;
             }
         }
@@ -77,8 +76,9 @@ namespace NexLink.Core
                 {
                     if (_buttons[i].Id == id)
                     {
-                        _buttons.RemoveAt(i);
-                        SaveUnsafe();
+                        var next = new List<DeckButtonItem>(_buttons);
+                        next.RemoveAt(i);
+                        SaveUnsafe(next);
                         return true;
                     }
                 }
@@ -90,8 +90,7 @@ namespace NexLink.Core
         {
             lock (_lock)
             {
-                _buttons = CreateDefaultButtons();
-                SaveUnsafe();
+                SaveUnsafe(CreateDefaultButtons());
                 return true;
             }
         }
@@ -102,7 +101,7 @@ namespace NexLink.Core
             {
                 for (int i = 0; i < _buttons.Count; i++)
                 {
-                    if (_buttons[i].Id == id) return _buttons[i];
+                    if (_buttons[i].Id == id) return _buttons[i].Copy();
                 }
                 return null;
             }
@@ -147,29 +146,29 @@ namespace NexLink.Core
                     string json = File.ReadAllText(_filePath, Encoding.UTF8);
                     System.Web.Script.Serialization.JavaScriptSerializer ser = new System.Web.Script.Serialization.JavaScriptSerializer();
                     List<DeckButtonItem> loaded = ser.Deserialize<List<DeckButtonItem>>(json);
-                    if (loaded != null && loaded.Count > 0) return loaded;
+                    if (loaded != null && loaded.TrueForAll(item => item != null && !string.IsNullOrEmpty(item.Id))) return loaded;
                 }
                 catch { }
+                _preserveOriginal = true;
+                return CreateDefaultButtons();
             }
             List<DeckButtonItem> defaults = CreateDefaultButtons();
-            try { File.WriteAllText(_filePath, Protocol.ToJson(defaults), Encoding.UTF8); } catch { }
+            try { JsonFile.Save(_filePath, defaults); } catch (IOException) { }
             return defaults;
         }
 
-        private void SaveUnsafe()
+        private void SaveUnsafe(List<DeckButtonItem> next)
         {
-            try
-            {
-                File.WriteAllText(_filePath, Protocol.ToJson(_buttons), Encoding.UTF8);
-            }
-            catch { }
+            string backup = _preserveOriginal ? _filePath + "." + Guid.NewGuid().ToString("N") + ".bak" : null;
+            JsonFile.Save(_filePath, next, backup);
+            _preserveOriginal = false;
+            _buttons = next;
         }
 
         public static List<DeckButtonItem> CreateDefaultButtons()
         {
             return new List<DeckButtonItem>
             {
-                // Default profile
                 Btn("def_play", "Default", "Play / Pause", "⏯", "cyan", "macro", "play_pause"),
                 Btn("def_prev", "Default", "Bài trước", "⏮", "", "macro", "prev"),
                 Btn("def_next", "Default", "Bài sau", "⏭", "", "macro", "next"),
@@ -186,7 +185,6 @@ namespace NexLink.Core
                 Btn("def_undo", "Default", "Hoàn tác", "↩", "", "combo", "CTRL+Z"),
                 Btn("def_lock", "Default", "Khóa PC", "🔒", "danger", "macro", "lock"),
 
-                // Browser profile
                 Btn("br_newtab", "Browser", "Tab mới", "➕", "cyan", "combo", "CTRL+T"),
                 Btn("br_close", "Browser", "Đóng Tab", "✖", "danger", "combo", "CTRL+W"),
                 Btn("br_reopen", "Browser", "Mở lại Tab", "↩", "violet", "combo", "CTRL+SHIFT+T"),
@@ -197,7 +195,6 @@ namespace NexLink.Core
                 Btn("br_full", "Browser", "Toàn MH", "⛶", "", "combo", "F11"),
                 Btn("br_yt_play", "Browser", "Phát/Dừng", "⏯", "cyan", "macro", "play_pause"),
 
-                // Dev profile
                 Btn("dev_pal", "Dev", "Command Pal", "⌘", "cyan", "combo", "CTRL+SHIFT+P"),
                 Btn("dev_save", "Dev", "Lưu file", "💾", "", "combo", "CTRL+S"),
                 Btn("dev_run", "Dev", "Run / F5", "▶", "cyan", "combo", "F5"),
@@ -207,7 +204,6 @@ namespace NexLink.Core
                 Btn("dev_cmt", "Dev", "Comment", "💬", "", "combo", "CTRL+K"),
                 Btn("dev_undo", "Dev", "Undo", "↩", "", "combo", "CTRL+Z"),
 
-                // Media profile
                 Btn("med_play", "Media", "Play / Pause", "⏯", "cyan", "macro", "play_pause"),
                 Btn("med_prev", "Media", "Bài trước", "⏮", "", "macro", "prev"),
                 Btn("med_next", "Media", "Bài sau", "⏭", "", "macro", "next"),
@@ -218,7 +214,6 @@ namespace NexLink.Core
                 Btn("med_mute", "Media", "Tắt tiếng", "🔇", "danger", "macro", "vol_mute"),
                 Btn("med_full", "Media", "Fullscreen", "⛶", "violet", "combo", "F"),
 
-                // Office / Design profile
                 Btn("off_save", "Office", "Lưu (Ctrl+S)", "💾", "cyan", "combo", "CTRL+S"),
                 Btn("off_undo", "Office", "Undo", "↩", "", "combo", "CTRL+Z"),
                 Btn("off_redo", "Office", "Redo", "↪", "", "combo", "CTRL+Y"),

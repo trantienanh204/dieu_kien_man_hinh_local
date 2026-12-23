@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -15,42 +16,43 @@ namespace NexLink.Core
         public string Bucket { get; set; }
     }
 
-    /// <summary>
-    /// Manages ReceivedFiles (phone -> laptop) and SharedFiles (laptop -> phone) with path-traversal guards.
-    /// </summary>
     public class FileTransferManager
     {
         private readonly string _defaultBaseDir;
-        private string _receivedDir;
-        private string _sharedDir;
+        private volatile string _root;
 
-        public FileTransferManager(string baseDataDir)
+        public FileTransferManager(string baseDataDir, string customRootDir = "")
         {
             _defaultBaseDir = Path.GetFullPath(baseDataDir);
-            SetBaseRoot("");
-            CleanupStalePartFiles(TimeSpan.FromHours(48));
+            try { SetBaseRoot(customRootDir); }
+            catch (IOException)
+            {
+                if (string.IsNullOrEmpty(customRootDir)) throw;
+                SetBaseRoot("");
+            }
+        }
+
+        internal static string PrepareRoot(string path)
+        {
+            try
+            {
+                string root = Path.GetFullPath(path);
+                Directory.CreateDirectory(Path.Combine(root, "ReceivedFiles"));
+                Directory.CreateDirectory(Path.Combine(root, "SharedFiles"));
+                return root;
+            }
+            catch (Exception ex)
+            {
+                throw new IOException("Không thể sử dụng thư mục nhận tệp.", ex);
+            }
         }
 
         public void SetBaseRoot(string customRootDir)
         {
-            string root = _defaultBaseDir;
-            if (!string.IsNullOrEmpty(customRootDir))
-            {
-                try
-                {
-                    string candidate = Path.GetFullPath(customRootDir);
-                    Directory.CreateDirectory(candidate);
-                    root = candidate;
-                }
-                catch
-                {
-                    root = _defaultBaseDir;
-                }
-            }
-            _receivedDir = Path.GetFullPath(Path.Combine(root, "ReceivedFiles"));
-            _sharedDir = Path.GetFullPath(Path.Combine(root, "SharedFiles"));
-            Directory.CreateDirectory(_receivedDir);
-            Directory.CreateDirectory(_sharedDir);
+            string root = PrepareRoot(string.IsNullOrEmpty(customRootDir) ? _defaultBaseDir : customRootDir);
+            if (root == _root) return;
+            _root = root;
+            CleanupStalePartFiles(TimeSpan.FromHours(48));
         }
 
         public int CleanupStalePartFiles(TimeSpan maxAge)
@@ -64,13 +66,15 @@ namespace NexLink.Core
                 {
                     string partsDir = Path.Combine(GetBucketDir(buckets[b]), ".parts");
                     if (!Directory.Exists(partsDir)) continue;
-                    string[] files = Directory.GetFiles(partsDir);
-                    for (int i = 0; i < files.Length; i++)
+                    var files = new DirectoryInfo(partsDir).GetFiles().Where(f =>
+                        f.Extension == ".part" || f.Extension == ".meta" || f.Extension == ".done" || f.Extension == ".tmp");
+                    foreach (var session in files.GroupBy(f => f.Name.Split('.')[0], StringComparer.OrdinalIgnoreCase))
                     {
                         try
                         {
-                            FileInfo fi = new FileInfo(files[i]);
-                            if (fi.LastWriteTimeUtc < cutoff)
+                            if (session.Any(f => f.LastWriteTimeUtc >= cutoff)) continue;
+                            // A locked partial must stop cleanup before its token is removed.
+                            foreach (FileInfo fi in session.OrderBy(f => f.Extension == ".part" ? 0 : 1))
                             {
                                 fi.Delete();
                                 removed++;
@@ -86,12 +90,12 @@ namespace NexLink.Core
 
         public string ReceivedDir
         {
-            get { return _receivedDir; }
+            get { return Path.Combine(_root, "ReceivedFiles"); }
         }
 
         public string SharedDir
         {
-            get { return _sharedDir; }
+            get { return Path.Combine(_root, "SharedFiles"); }
         }
 
         public string SanitizeFileName(string rawName)
@@ -113,11 +117,23 @@ namespace NexLink.Core
 
         public string SaveFile(string bucket, string fileName, byte[] data)
         {
-            string dir = GetBucketDir(bucket);
             string safe = SanitizeFileName(fileName);
-            string target = ResolveUniquePath(dir, safe);
-            File.WriteAllBytes(target, data ?? new byte[0]);
-            return Path.GetFileName(target);
+            string parts = GetPartsDir(bucket);
+            string temp = Path.Combine(parts, Guid.NewGuid().ToString("N") + ".tmp");
+            var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (stream)
+                {
+                    if (data != null) stream.Write(data, 0, data.Length);
+                }
+                return Path.GetFileName(MoveToUniquePath(temp, Path.GetDirectoryName(parts), safe));
+            }
+            catch
+            {
+                try { File.Delete(temp); } catch { }
+                throw;
+            }
         }
 
         public bool TryResolveFilePath(string bucket, string fileName, out string fullPath)
@@ -137,6 +153,19 @@ namespace NexLink.Core
             }
             fullPath = candidate;
             return true;
+        }
+
+        public string UnsharedDir { get { return Path.Combine(_root, "UnsharedFiles"); } }
+
+        public string StopSharing(string name)
+        {
+            string path;
+            if (!TryResolveFilePath("shared", name, out path) || !string.Equals(name, Path.GetFileName(path), StringComparison.Ordinal)) return null;
+            string archive = UnsharedDir;
+            Directory.CreateDirectory(archive);
+            string saved = MoveToUniquePath(path, archive, name);
+            InvalidateDoneMarkersForFile("shared", name);
+            return Path.GetFileName(saved);
         }
 
         public bool DeleteFile(string bucket, string fileName)
@@ -202,26 +231,32 @@ namespace NexLink.Core
         {
             if (string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase))
             {
-                return _sharedDir;
+                return SharedDir;
             }
-            return _receivedDir;
+            return ReceivedDir;
         }
 
-        private static string ResolveUniquePath(string dir, string fileName)
+        private static string MoveToUniquePath(string source, string dir, string fileName)
         {
-            string path = Path.Combine(dir, fileName);
-            if (!File.Exists(path)) return path;
-
             string stem = Path.GetFileNameWithoutExtension(fileName);
             string ext = Path.GetExtension(fileName);
-            int counter = 1;
-            while (counter < 10000)
+            for (int counter = 0; counter < 10000; counter++)
             {
-                string candidate = Path.Combine(dir, string.Format("{0}_{1}{2}", stem, counter, ext));
-                if (!File.Exists(candidate)) return candidate;
-                counter++;
+                string candidate = Path.Combine(dir, counter == 0 ? fileName : stem + "_" + counter + ext);
+                if (File.Exists(candidate)) continue;
+                try
+                {
+                    File.Move(source, candidate);
+                    return candidate;
+                }
+                catch (IOException)
+                {
+                    if (!File.Exists(candidate)) throw;
+                }
             }
-            return Path.Combine(dir, Guid.NewGuid().ToString("N") + ext);
+            string fallback = Path.Combine(dir, Guid.NewGuid().ToString("N") + ext);
+            File.Move(source, fallback);
+            return fallback;
         }
 
         private string GetPartsDir(string bucket)
@@ -321,7 +356,7 @@ namespace NexLink.Core
                 if (TryReadValidDone(bucket, donePath, out doneTok, out doneName, out doneTotal, out doneSender))
                 {
                     bool tokOk = !enforceTokenOnResume || FixedTimeEquals(providedToken, doneTok);
-                    bool senderOk = doneSender == "anon" || string.Equals(doneSender, cleanSender, StringComparison.Ordinal);
+                    bool senderOk = SameOwner(doneSender, cleanSender, enforceTokenOnResume);
                     if (tokOk && senderOk && doneTotal == totalSize)
                     {
                         uploadToken = string.IsNullOrEmpty(doneTok) ? uploadToken : doneTok;
@@ -348,7 +383,7 @@ namespace NexLink.Core
                     if (tokenMatches &&
                         existingTotal == totalSize &&
                         string.Equals(existingName, safeName, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(existingSender, cleanSender, StringComparison.Ordinal))
+                        SameOwner(existingSender, cleanSender, enforceTokenOnResume))
                     {
                         FileInfo fi = new FileInfo(partPath);
                         if (fi.Length >= 0 && fi.Length <= totalSize)
@@ -363,14 +398,15 @@ namespace NexLink.Core
                             return true;
                         }
                     }
-                    else
-                    {
-                        // Different sender/token or metadata collision: issue isolated session ID & secret token
-                        uploadId = "srv_" + Guid.NewGuid().ToString("N").Substring(0, 16);
-                        partPath = Path.Combine(partsDir, uploadId + ".part");
-                        metaPath = Path.Combine(partsDir, uploadId + ".meta");
-                    }
                 }
+            }
+
+            // Preserve partial uploads even when the original metadata cannot be read.
+            if (File.Exists(partPath) || File.Exists(metaPath))
+            {
+                uploadId = "srv_" + Guid.NewGuid().ToString("N").Substring(0, 16);
+                partPath = Path.Combine(partsDir, uploadId + ".part");
+                metaPath = Path.Combine(partsDir, uploadId + ".meta");
             }
 
             if (!CheckFreeSpace(bucket, totalSize, out error))
@@ -380,8 +416,7 @@ namespace NexLink.Core
 
             try
             {
-                if (File.Exists(partPath)) File.Delete(partPath);
-                using (FileStream fs = new FileStream(partPath, FileMode.Create, FileAccess.Write)) { }
+                using (FileStream fs = new FileStream(partPath, FileMode.CreateNew, FileAccess.Write)) { }
                 File.WriteAllText(metaPath, totalSize + "\n" + safeName + "\n" + cleanSender + "\n" + uploadToken, Encoding.UTF8);
                 return true;
             }
@@ -438,6 +473,14 @@ namespace NexLink.Core
             int diff = 0;
             for (int i = 0; i < ba.Length; i++) diff |= ba[i] ^ bb[i];
             return diff == 0;
+        }
+
+        private static bool SameOwner(string saved, string current, bool requireToken)
+        {
+            // The upload secret survives a login cookie rotation. Stable sender IDs must still match.
+            return saved == current || (requireToken &&
+                (saved.StartsWith("sess_", StringComparison.Ordinal) || saved.StartsWith("session_", StringComparison.Ordinal)) &&
+                (current.StartsWith("sess_", StringComparison.Ordinal) || current.StartsWith("session_", StringComparison.Ordinal)));
         }
 
         private static string SanitizeSenderKey(string rawSender)
@@ -615,9 +658,8 @@ namespace NexLink.Core
             string movedFinalPath = null;
             try
             {
-                string dir = GetBucketDir(bucket);
-                string finalPath = ResolveUniquePath(dir, safeName);
-                File.Move(partPath, finalPath);
+                string dir = Path.GetDirectoryName(partsDir);
+                string finalPath = MoveToUniquePath(partPath, dir, safeName);
                 movedFinalPath = finalPath;
                 savedName = Path.GetFileName(finalPath);
                 long doneMtimeTicks = 0;

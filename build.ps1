@@ -1,3 +1,4 @@
+param([switch]$Rollback)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -8,7 +9,21 @@ if (-not (Test-Path $csc)) {
 $binDir = Join-Path $root "bin"
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-# Generate a crisp PNG-backed 64x64 ICO file for the standalone Windows app
+$target = Join-Path $binDir "NexLink.exe"
+$previous = Join-Path $binDir "NexLink.previous"
+function Assert-NexLinkStopped {
+    if (Get-Process -Name NexLink -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }) {
+        throw "NexLink is running. Choose Settings > Exit NexLink first."
+    }
+}
+Assert-NexLinkStopped
+if ($Rollback) {
+    if (!(Test-Path -LiteralPath $previous -PathType Leaf)) { throw "No previous build available." }
+    [IO.File]::Replace($previous, $target, "$target.replaced")
+    Write-Host "Restored $target"
+    return
+}
+
 $icoPath = Join-Path $binDir "nexlink.ico"
 Add-Type -AssemblyName System.Drawing
 $bmp = New-Object System.Drawing.Bitmap(64, 64)
@@ -38,7 +53,6 @@ $bw.Write([UInt32]$pngBytes.Length); $bw.Write([UInt32]22)
 $bw.Write($pngBytes)
 $bw.Close(); $fs.Close()
 
-# Embed all web assets inside the executable so NexLink.exe runs standalone as a single file
 $webRoot = Join-Path $root "web"
 $resArgs = @()
 if (Test-Path $webRoot) {
@@ -50,7 +64,9 @@ if (Test-Path $webRoot) {
 }
 
 $srcFiles = Get-ChildItem -Path (Join-Path $root "src") -Filter "*.cs" -Recurse | ForEach-Object { $_.FullName }
-$exeOut = Join-Path $binDir "NexLink.exe"
+$stage = Join-Path $binDir "staged"
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+$exeOut = Join-Path $stage "NexLink.exe"
 
 Write-Host "Building standalone Windows App: NexLink.exe..."
 & $csc /nologo /target:winexe /optimize+ /win32icon:$icoPath /out:$exeOut `
@@ -77,6 +93,7 @@ $testSrc = Join-Path $root "tests\NexLink.Tests.cs"
 if (Test-Path $testSrc) {
     $libSrc = $srcFiles | Where-Object { $_ -notmatch "Program\.cs$" }
     $testExe = Join-Path $binDir "NexLink.Tests.exe"
+    $testSrc = Get-ChildItem -Path (Join-Path $root "tests") -Filter "*.cs" -File | ForEach-Object { $_.FullName }
     Write-Host "Building NexLink.Tests.exe..."
     & $csc /nologo /target:exe /optimize+ /out:$testExe `
         /reference:System.dll `
@@ -92,4 +109,10 @@ if (Test-Path $testSrc) {
     }
 }
 
-Write-Host "Build succeeded: $exeOut"
+Assert-NexLinkStopped
+if (Test-Path -LiteralPath $target) {
+    [IO.File]::Replace($exeOut, $target, $previous)
+} else {
+    [IO.File]::Move($exeOut, $target)
+}
+Write-Host "Build succeeded: $target"

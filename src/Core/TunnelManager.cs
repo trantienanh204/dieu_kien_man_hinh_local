@@ -9,9 +9,6 @@ namespace NexLink.Core
 {
     public delegate void TunnelStatusCallback(bool running, string publicUrl, string message);
 
-    /// <summary>
-    /// Manages optional Cloudflare Quick Tunnel (cloudflared.exe) for remote access over Internet.
-    /// </summary>
     public class TunnelManager : IDisposable
     {
         private readonly string _baseDir;
@@ -30,10 +27,10 @@ namespace NexLink.Core
             _baseDir = baseDir;
         }
 
-        public bool Running { get { return _running && _proc != null && !_proc.HasExited; } }
+        public bool Running { get { lock (_lock) return _running && _proc != null && !_proc.HasExited; } }
         public bool Installing { get { return _installing; } }
         public bool HasError { get { return _hasError; } }
-        public string PublicUrl { get { return _publicUrl; } }
+        public string PublicUrl { get { lock (_lock) return Running ? _publicUrl : ""; } }
         public string StatusMessage { get { return _statusMessage; } }
 
         public string FindCloudflared()
@@ -86,7 +83,7 @@ namespace NexLink.Core
                 finally
                 {
                     _installing = false;
-                    if (onUpdate != null) onUpdate(Running, _publicUrl, _statusMessage);
+                    if (onUpdate != null) onUpdate(Running, PublicUrl, _statusMessage);
                 }
             });
             t.IsBackground = true;
@@ -103,12 +100,11 @@ namespace NexLink.Core
                 _statusMessage = "Chưa có cloudflared.exe. Hãy bấm Tải cloudflared tự động.";
                 return false;
             }
-            StopTunnel();
-
             int sessionId;
             Process startedProc;
             lock (_lock)
             {
+                if (!StopTunnel()) return false;
                 _sessionSeq++;
                 sessionId = _sessionSeq;
                 _publicUrl = "";
@@ -128,35 +124,39 @@ namespace NexLink.Core
                 psi.RedirectStandardError = true;
                 psi.CreateNoWindow = true;
 
-                startedProc = Process.Start(psi);
                 lock (_lock)
                 {
-                    _proc = startedProc;
+                    if (_sessionSeq != sessionId) return false;
+                    _proc = startedProc = Process.Start(psi);
                 }
                 if (onUpdate != null) onUpdate(true, "", _statusMessage);
 
-                Thread errReader = new Thread(delegate() { ReadStream(startedProc, startedProc.StandardError, sessionId, true, onUpdate); });
+                Thread errReader = new Thread(delegate() { ReadStream(startedProc, sessionId, true, onUpdate); });
                 errReader.IsBackground = true;
                 errReader.Start();
 
-                Thread outReader = new Thread(delegate() { ReadStream(startedProc, startedProc.StandardOutput, sessionId, false, onUpdate); });
+                Thread outReader = new Thread(delegate() { ReadStream(startedProc, sessionId, false, onUpdate); });
                 outReader.IsBackground = true;
                 outReader.Start();
                 return true;
             }
             catch (Exception ex)
             {
-                _running = false;
-                _hasError = true;
-                _statusMessage = "Không mở được tunnel: " + ex.Message;
+                lock (_lock)
+                {
+                    if (sessionId != _sessionSeq || !StopTunnel()) return false;
+                    _hasError = true;
+                    _statusMessage = "Không mở được tunnel: " + ex.Message;
+                }
                 return false;
             }
         }
 
-        private void ReadStream(Process proc, StreamReader sr, int sessionId, bool isStdErr, TunnelStatusCallback onUpdate)
+        private void ReadStream(Process proc, int sessionId, bool isStdErr, TunnelStatusCallback onUpdate)
         {
             try
             {
+                var sr = isStdErr ? proc.StandardError : proc.StandardOutput;
                 string line;
                 while ((line = sr.ReadLine()) != null)
                 {
@@ -195,7 +195,7 @@ namespace NexLink.Core
 
             if (!isStdErr) return;
 
-            try { proc.WaitForExit(1500); } catch { }
+            try { proc.WaitForExit(); } catch (InvalidOperationException) { return; }
 
             bool notifyClosed = false;
             string closedMsg = "";
@@ -204,7 +204,9 @@ namespace NexLink.Core
                 if (_sessionSeq == sessionId && _running)
                 {
                     _running = false;
-                    if (string.IsNullOrEmpty(_publicUrl))
+                    bool hadUrl = !string.IsNullOrEmpty(_publicUrl);
+                    _publicUrl = "";
+                    if (!hadUrl || proc.ExitCode != 0)
                     {
                         _hasError = true;
                         int exitCode = -1;
@@ -260,25 +262,34 @@ namespace NexLink.Core
             return m.Success ? m.Value : null;
         }
 
-        public void StopTunnel()
+        public bool StopTunnel()
         {
-            Process toKill;
             lock (_lock)
             {
+                if (_proc != null)
+                {
+                    try
+                    {
+                        if (!_proc.HasExited) _proc.Kill();
+                        if (!_proc.WaitForExit(1500)) throw new TimeoutException();
+                    }
+                    catch (Exception ex)
+                    {
+                        _hasError = true;
+                        _statusMessage = "Không thể xác nhận đã tắt tunnel: " + ex.Message;
+                        return false;
+                    }
+                    _proc.Dispose();
+                    _proc = null;
+                }
                 _sessionSeq++;
                 _running = false;
                 _hasError = false;
                 _publicUrl = "";
                 _lastErrorLine = "";
-                toKill = _proc;
-                _proc = null;
                 _statusMessage = "Tunnel đã tắt.";
+                return true;
             }
-            try
-            {
-                if (toKill != null && !toKill.HasExited) toKill.Kill();
-            }
-            catch { }
         }
 
         public void Dispose()

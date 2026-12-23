@@ -36,6 +36,17 @@ html, body {
   z-index: 20;
 }
 .hud-left, .hud-right { display: flex; align-items: center; gap: 7px; }
+.hud-left { min-width: 0; margin-right: 6px; }
+.hud-left .dot { flex-shrink: 0; }
+@media (max-width: 380px) {
+  #mVersion { display: block; }
+}
+.session-info, .hud-stats { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.session-info { margin-top: 2px; }
+#mSessionCode { color: var(--cyan); font-weight: 600; margin-right: 4px; }
+.hud-stats { display: grid; justify-items: end; white-space: nowrap; }
+.hud-right button { min-height: 36px; white-space: nowrap; }
+#btnHudCollapse { min-width: 36px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
 .dot.off { background: #f59e0b; box-shadow: none; }
 .pill {
@@ -111,6 +122,14 @@ html, body {
   background: #02040a;
   overflow: hidden;
   touch-action: none;
+}
+#frameWait:not([hidden]) {
+  position: absolute; inset: 0; z-index: 16; display: grid; place-items: center;
+  background: rgba(2,4,10,.74); backdrop-filter: blur(5px);
+}
+#frameWait span {
+  padding: 10px 16px; border: 1px solid var(--border); border-radius: 24px;
+  background: var(--glass); color: var(--cyan); font-size: 13px; font-weight: 600;
 }
 #pcCanvas {
   display: block;
@@ -230,6 +249,13 @@ html, body {
   font-size: 12.5px; line-height: 1.5;
 }
 .cast-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.replay-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 12px 0; font-size: 13px; }
+.replay-row button { flex-shrink: 0; }
+button:disabled { opacity: .56; cursor: not-allowed; }
+#mobileClipNotice button { margin-top: 8px; }
+#mobileClipPreview { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; max-height: 22vh; padding-top: 8px; }
+.m-file-row span { overflow-wrap: anywhere; }
+.m-file-row a { flex-shrink: 0; }
 .cast-preview-wrap {
   border-radius: 14px; border: 1px solid var(--border);
   background: #02050b; overflow: hidden; padding: 10px; text-align: center;
@@ -253,7 +279,7 @@ html, body {
 .m-input, .m-textarea {
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); background: rgba(7, 11, 20, 0.9);
-  color: var(--text); font-size: 14px; outline: none;
+  color: var(--text); font-size: 16px; min-width: 0;
 }
 .m-textarea { height: 170px; margin-bottom: 12px; resize: none; }
 
@@ -266,23 +292,47 @@ html, body {
 .m-btn-danger { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
 
 .bottom-dock {
-  display: flex; overflow-x: auto; gap: 2px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); position: relative; z-index: 30;
   background: var(--glass); border-top: 1px solid var(--border);
-  padding: 5px 4px env(safe-area-inset-bottom);
+  padding: 5px 4px max(5px, env(safe-area-inset-bottom));
 }
 .dock-btn {
-  flex: 1 0 54px;
-  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 46px;
   background: transparent; border: none; color: var(--muted);
   font-size: 18px; padding: 5px 2px; border-radius: 10px;
 }
+.dock-btn svg { width: 1.18em; height: 1.18em; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+#bottomDock > .dock-btn span { max-width: 100%; line-height: 1.15; }
+@media (max-width: 359px) {
+  #bottomDock > .dock-btn span { font-size: 10px; }
+  .hud-top { padding-inline: 6px; }
+  .hud-right { gap: 4px; }
+}
+#moreModes #editDock { grid-column: 1/-1; min-height: 42px; color: var(--cyan); }
+#dockDialog { width: min(340px, 94vw); color: var(--text); background: #101b30; border: 1px solid var(--border); border-radius: 16px; }
+#dockDialog::backdrop { background: #020713b8; }
+#dockDialog p { font-size: 13px; color: var(--muted); }
+#dockDialog footer { display: flex; justify-content: space-between; margin-top: 14px; }
+#dockSlots label { display: flex; align-items: center; gap: 12px; margin-top: 6px; }
+#dockSlots select, #speakerNotes { width: 100%; padding: 8px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: 16px; }
+#dockDialog button, #dockSlots select { min-height: 44px; }
+#moreModes:not([hidden]) {
+#speakerNotes { font-family: inherit; resize: none; }
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 10px;
+  position: absolute; bottom: calc(100% + 6px); right: 8px; width: min(340px, 95vw);
+  border: 1px solid var(--border); border-radius: 18px; background: #0f172a;
+  box-shadow: 0 10px 32px #0009;
+}
+#moreModes button { background-color: #ffffff08; min-height: 64px; }
+#moreModes span { font-size: 13px; }
+#btnMoreModes[aria-expanded=true] { color: var(--cyan); }
 
 .gp-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 10px 4px; }
 .gp-shoulders { display: flex; gap: 6px; padding: 4px 10px; overflow-x: auto; }
 .gp-shoulders .k-btn { flex: 1 0 auto; font-size: 11px; padding: 7px 9px; }
 .gp-body { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px; align-items: center; min-height: 0; }
 .gp-stick-zone {
-  width: 150px; height: 150px; margin: auto; border-radius: 50%;
+  width: min(150px,44vw); aspect-ratio: 1; margin: auto; border-radius: 50%;
   background: radial-gradient(circle, rgba(0,229,255,0.12), rgba(15,23,42,0.92));
   border: 2px solid rgba(0,229,255,0.45); position: relative; touch-action: none;
 }
@@ -311,6 +361,25 @@ html, body {
 .gp-btn.y { border-color: rgba(245,158,11,0.55); }
 .deck-head-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .deck-profile-pills { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 12px; padding-bottom: 4px; }
+#view-tablet .tp-header { flex-wrap: wrap; gap: 6px; font-size: 13px; }
+.tablet-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+#btnPresent[aria-pressed=true], #btnTabletLaserToggle[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
+#presentTools:not([hidden]) { display: flex; gap: 10px; margin: 0 12px 8px; }
+#view-tablet #presentTools button { flex: 1; font-size: 15px; min-height: 48px; color: var(--cyan); }
+#presentNotes { margin: 0 12px; font-size: 13px; max-height: 34%; overflow: auto; }
+#presentNotes summary { padding: 9px 0; }
+#btnPresent[aria-pressed=true] + #btnTabletLaserToggle, #view-tablet.presenting .screen-toolbar { display: none; }
+#view-tablet .t-btn { min-height: 38px; }
+#view-tablet .screen-toolbar { flex-wrap: wrap; }
+#view-tablet.laser .screen-toolbar .t-btn:not(#btnKeepAwakeMob),
+#view-tablet.laser #btnTabletZone { display: none; }
+#view-tablet.laser #tabletCanvas { opacity: 0; }
+#btnTabletLaserToggle.active { color: #ffbcc6; border-color: #ff5269; background: #41182c; }
+#laserDot {
+  position: absolute; pointer-events: none; transform: translate(-50%, -50%);
+  width: 16px; height: 16px; border-radius: 50%; background: #fff;
+  border: 5px solid #ff2144; box-shadow: 0 0 12px 5px #ff21449c;
+}
 .tablet-wrap {
   flex: 1; margin: 4px 12px 10px; border-radius: 16px;
   background-color: #070c18;
@@ -320,14 +389,13 @@ html, body {
   overflow: hidden; touch-action: none; position: relative;
 }
 #tabletCanvas { width: 100%; height: 100%; display: block; }
-/* dock-btn styles defined above */
-.dock-btn span { font-size: 10px; font-weight: 600; }
+.dock-btn span { font-size: 11px; font-weight: 600; }
 .dock-btn.active { color: var(--cyan); background: rgba(0,229,255,0.1); }
 
 .pin-overlay {
   position: fixed; inset: 0; z-index: 100;
   background: rgba(5, 8, 17, 0.94); backdrop-filter: blur(18px);
-  display: grid; place-items: center; padding: 20px;
+  display: grid; place-items: center; padding: 20px; overflow-y: auto;
 }
 .pin-card {
   width: 100%; max-width: 320px; padding: 26px 22px; border-radius: 20px;
@@ -335,10 +403,11 @@ html, body {
   text-align: center; display: flex; flex-direction: column; gap: 12px;
 }
 .pin-logo { font-size: 34px; }
+.pin-input:focus-visible { outline: 2px solid var(--cyan); }
 .pin-card h2 { margin: 0; }
 .pin-card p { margin: 0; font-size: 13px; color: var(--muted); }
 .pin-input {
-  text-align: center; font-size: 26px; letter-spacing: 10px; font-family: Consolas, monospace;
+  width: 100%; text-align: center; font-size: 26px; letter-spacing: 6px; font-family: Consolas, monospace;
   padding: 10px; border-radius: 12px; border: 1px solid rgba(0,229,255,0.45);
   background: #060a13; color: var(--cyan); outline: none;
 }
@@ -371,7 +440,6 @@ html, body {
   text-align: center; white-space: pre-wrap;
 }
 
-/* Immersive Fullscreen Theater Mode (works on both Android & iOS/Safari) */
 body.immersive-fs .hud-top,
 body.immersive-fs .bottom-dock,
 body.immersive-fs .screen-toolbar {
@@ -400,80 +468,46 @@ body.immersive-fs .kbd-drawer {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.75);
 }
 
-/* Sleek 2-Rail Landscape Handheld Layout: 100% full height for Laptop screen */
 @media (orientation: landscape) and (max-height: 560px) {
+  #view-tablet .screen-toolbar { flex-wrap: nowrap; }
+  #view-tablet.presenting .tp-header { flex-wrap: nowrap; padding-block: 3px; }
+  #view-tablet.presenting #tabletTitle { font-size: 12px; }
+  #view-tablet.presenting #presentTools button { min-height: 40px; }
+  #view-tablet.presenting .tablet-wrap { min-height: 48px; }
+  #view-tablet.presenting { overflow: auto; }
   body:not(.immersive-fs) .mobile-shell {
     display: grid;
-    grid-template-columns: 60px minmax(0, 1fr);
+    grid-template-columns: 76px minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     padding-left: env(safe-area-inset-left);
     padding-right: env(safe-area-inset-right);
     background: #02040a;
   }
   body:not(.immersive-fs) .hud-top {
-    grid-column: 1;
+    grid-column: 1 / -1;
     grid-row: 1;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    padding: 6px 3px 5px;
-    border-bottom: 1px solid var(--border);
-    border-right: 1px solid var(--border);
-    background: rgba(10, 15, 28, 0.94);
-  }
-  body:not(.immersive-fs) .hud-left {
-    justify-content: center;
-    gap: 0;
-  }
-  body:not(.immersive-fs) #mStatusText,
-  body:not(.immersive-fs) #btnHudCollapse {
-    display: none;
-  }
-  body:not(.immersive-fs) .hud-right {
-    flex-direction: column;
-    gap: 3px;
-    width: 100%;
-  }
-  body:not(.immersive-fs) .hud-right .pill {
-    font-size: 9.5px;
-    padding: 1px 4px;
-    width: 52px;
-    text-align: center;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  body:not(.immersive-fs) #btnMobileDisconnect {
-    font-size: 10px;
-    padding: 3px 5px;
-    width: 52px;
+    padding-block: 2px;
   }
   body:not(.immersive-fs) .bottom-dock {
     grid-column: 1;
     grid-row: 2;
-    flex-direction: column;
-    overflow-y: auto;
-    overflow-x: hidden;
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(5, 1fr);
     border-top: none;
     border-right: 1px solid var(--border);
-    padding: 4px 3px env(safe-area-inset-bottom);
-    gap: 3px;
+    padding: 3px 2px max(3px, env(safe-area-inset-bottom));
     background: rgba(10, 15, 28, 0.94);
   }
   body:not(.immersive-fs) .dock-btn {
-    flex: 0 0 auto;
-    width: 100%;
-    padding: 5px 2px;
+    min-height: 0;
+    padding: 2px;
     font-size: 15px;
     gap: 1px;
   }
-  body:not(.immersive-fs) .dock-btn span {
-    font-size: 8.5px;
-  }
+  #moreModes:not([hidden]) { bottom: 5px; left: 100%; width: min(340px, 70vw); }
   body:not(.immersive-fs) .mode-stage {
     grid-column: 2;
-    grid-row: 1 / -1;
-    height: 100dvh;
+    grid-row: 2;
   }
   body:not(.immersive-fs) #view-screen.active {
     flex-direction: row;

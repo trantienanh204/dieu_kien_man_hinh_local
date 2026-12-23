@@ -30,6 +30,7 @@ namespace NexLink.Core
         public string Transport { get; set; }
         public int ScreenWidth { get; set; }
         public int ScreenHeight { get; set; }
+        public bool UsbReverseActive { get; set; }
     }
 
     public class AdbStatusSnapshot
@@ -39,11 +40,25 @@ namespace NexLink.Core
         public bool ScrcpyAvailable { get; set; }
         public string ScrcpyPath { get; set; }
         public bool UsbReverseActive { get; set; }
+        public int ReverseHttpPort { get; set; }
+        public int ReverseHttpsPort { get; set; }
         public List<AdbDeviceInfo> Devices { get; set; }
         public List<AdbMdnsService> MdnsServices { get; set; }
         public List<string> HotspotGateways { get; set; }
         public string UsbDiagnostic { get; set; }
         public bool MirrorRunning { get; set; }
+        public string WebStreamSerial { get; set; }
+        internal string ScrcpySerial { get; set; }
+
+        internal string GetSyncSerial()
+        {
+            string selected = string.IsNullOrEmpty(WebStreamSerial) ? ScrcpySerial : WebStreamSerial;
+            foreach (var device in Devices)
+                if (device.State == "device" && (string.IsNullOrEmpty(selected) || device.Serial == selected))
+                    return device.Serial;
+            return null;
+        }
+        public bool WebStreamConnecting { get; set; }
         public bool WebStreamRunning { get; set; }
         public bool Installing { get; set; }
         public int InstallProgress { get; set; }
@@ -53,18 +68,21 @@ namespace NexLink.Core
     public delegate void AdbFrameCallback(byte[] packet);
     public delegate void AdbInstallProgressCallback(bool installing, int percent, string message);
 
-    /// <summary>
-    /// Native Android USB/Wi-Fi bridge: auto-installs scrcpy+adb, queries devices,
-    /// launches 60fps scrcpy, streams live preview, and injects touch/key/text inputs.
-    /// </summary>
     public class AdbBridge
     {
         private readonly string _baseDir;
         private Process _scrcpyProcess;
-        private string _lastMessage = "";
+        private string _scrcpySerial;
+        private readonly object _scrcpyLock = new object();
+        private volatile string _lastMessage = "";
         private volatile bool _installing = false;
         private volatile int _installProgress = 0;
+        private volatile int[] _reversePorts;
         private volatile bool _webStreamRunning = false;
+        private readonly object _mirrorLock = new object();
+        private CancellationTokenSource _webStop;
+        private volatile string _webStreamSerial = "";
+        private volatile bool _webStreamConnecting;
         private Thread _webStreamThread;
         private readonly Dictionary<string, Size> _sizeCache = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
 
@@ -132,20 +150,27 @@ namespace NexLink.Core
             string usbDiag = devices.Count == 0 ? DetectUsbAdbDriverIssue() : "";
             List<string> hotspotGateways = NetworkHelper.GetWifiGateways();
             bool usbReverseActive = false;
-            if (!string.IsNullOrEmpty(adbPath))
+            int[] ports = _reversePorts;
+            if (ports != null)
             {
                 for (int i = 0; i < devices.Count; i++)
                 {
                     if (devices[i].Transport == "USB" && devices[i].State == "device")
                     {
                         string revList = RunCommand(adbPath, SerialArg(devices[i].Serial) + "reverse --list", 1500);
-                        if (revList.IndexOf("tcp:", StringComparison.OrdinalIgnoreCase) >= 0) usbReverseActive = true;
-                        break;
+                        devices[i].UsbReverseActive = HasReverse(revList, ports[0]) && (ports[1] <= 0 || HasReverse(revList, ports[1]));
+                        usbReverseActive |= devices[i].UsbReverseActive;
                     }
                 }
             }
 
-            bool mirrorRunning = _scrcpyProcess != null && !_scrcpyProcess.HasExited;
+            bool mirrorRunning;
+            string mirrorSerial;
+            lock (_scrcpyLock)
+            {
+                mirrorRunning = _scrcpyProcess != null && !_scrcpyProcess.HasExited;
+                mirrorSerial = mirrorRunning ? _scrcpySerial : null;
+            }
             return new AdbStatusSnapshot
             {
                 AdbAvailable = !string.IsNullOrEmpty(adbPath),
@@ -153,11 +178,16 @@ namespace NexLink.Core
                 ScrcpyAvailable = !string.IsNullOrEmpty(scrcpyPath),
                 ScrcpyPath = scrcpyPath ?? "",
                 UsbReverseActive = usbReverseActive,
+                ReverseHttpPort = ports == null ? 0 : ports[0],
+                ReverseHttpsPort = ports == null ? 0 : ports[1],
                 Devices = devices,
                 MdnsServices = mdns,
                 HotspotGateways = hotspotGateways,
                 UsbDiagnostic = usbDiag,
                 MirrorRunning = mirrorRunning,
+                ScrcpySerial = mirrorSerial,
+                WebStreamSerial = _webStreamSerial,
+                WebStreamConnecting = _webStreamConnecting,
                 WebStreamRunning = _webStreamRunning,
                 Installing = _installing,
                 InstallProgress = _installProgress,
@@ -167,8 +197,11 @@ namespace NexLink.Core
 
         public bool StartAutoInstall(AdbInstallProgressCallback onProgress)
         {
-            if (_installing) return false;
-            _installing = true;
+            lock (_scrcpyLock)
+            {
+                if (_installing) return false;
+                _installing = true;
+            }
             _installProgress = 2;
             _lastMessage = "Đang tìm phiên bản scrcpy + adb mới nhất từ GitHub...";
             if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
@@ -234,11 +267,7 @@ namespace NexLink.Core
                     _lastMessage = "Đang giải nén vào tools/scrcpy...";
                     if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
 
-                    if (Directory.Exists(extractDir))
-                    {
-                        Directory.Delete(extractDir, true);
-                    }
-                    ZipFile.ExtractToDirectory(zipPath, extractDir);
+                    InstallArchive(zipPath, extractDir);
                     try { File.Delete(zipPath); } catch { }
 
                     _installProgress = 100;
@@ -259,6 +288,35 @@ namespace NexLink.Core
             return true;
         }
 
+        internal static void InstallArchive(string zip, string destination)
+        {
+            // Stage outside tools so FindExecutable cannot pick an incomplete extraction.
+            string stage = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(destination)), ".scrcpy-" + Guid.NewGuid().ToString("N"));
+            string backup = stage + ".old";
+            try
+            {
+                ZipFile.ExtractToDirectory(zip, stage);
+                string[] copies = Directory.GetFiles(stage, "scrcpy.exe", SearchOption.AllDirectories);
+                if (copies.Length != 1 || new FileInfo(copies[0]).Length == 0)
+                    throw new InvalidDataException("Gói scrcpy không hợp lệ.");
+                string adb = Path.Combine(Path.GetDirectoryName(copies[0]), "adb.exe");
+                if (!File.Exists(adb) || new FileInfo(adb).Length == 0)
+                    throw new InvalidDataException("Gói scrcpy thiếu adb.exe.");
+                if (Directory.Exists(destination)) Directory.Move(destination, backup);
+                try { Directory.Move(stage, destination); }
+                catch
+                {
+                    if (Directory.Exists(backup)) Directory.Move(backup, destination);
+                    throw;
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(stage)) Directory.Delete(stage, true); } catch { }
+            }
+            try { if (Directory.Exists(backup)) Directory.Delete(backup, true); } catch { }
+        }
+
         public static string ExtractWin64ZipUrl(string releaseJson)
         {
             if (string.IsNullOrEmpty(releaseJson)) return null;
@@ -274,15 +332,6 @@ namespace NexLink.Core
                 _lastMessage = "Chưa có scrcpy.exe. Hãy bấm nút Tải & Cài tự động.";
                 return false;
             }
-
-            try
-            {
-                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
-                {
-                    _scrcpyProcess.Kill();
-                }
-            }
-            catch { }
 
             StringBuilder args = new StringBuilder();
             if (!string.IsNullOrEmpty(serial))
@@ -309,11 +358,24 @@ namespace NexLink.Core
                 psi.FileName = scrcpyPath;
                 psi.Arguments = args.ToString();
                 psi.UseShellExecute = false;
-                psi.CreateNoWindow = false;
+                psi.CreateNoWindow = true;
                 psi.WorkingDirectory = Path.GetDirectoryName(scrcpyPath);
-                _scrcpyProcess = Process.Start(psi);
-                _lastMessage = "Đã mở cửa sổ điều khiển Android 60fps!";
-                return true;
+                lock (_scrcpyLock)
+                {
+                    if (!StopScrcpy()) return false;
+                    _scrcpyProcess = Process.Start(psi);
+                    _scrcpySerial = serial;
+                    if (_scrcpyProcess.WaitForExit(1200))
+                    {
+                        _lastMessage = "scrcpy đã thoát (mã " + _scrcpyProcess.ExitCode + ").";
+                        _scrcpyProcess.Dispose();
+                        _scrcpyProcess = null;
+                        _scrcpySerial = null;
+                        return false;
+                    }
+                    _lastMessage = "Đã khởi chạy scrcpy.";
+                    return true;
+                }
             }
             catch (Exception ex)
             {
@@ -322,87 +384,147 @@ namespace NexLink.Core
             }
         }
 
-        public void StartWebMirror(string serial, AdbFrameCallback onFrame)
+        public bool StartWebMirror(string serial, AdbFrameCallback onFrame, Action onStopped = null)
         {
-            StopWebMirror();
-            string adbPath = FindExecutable("adb.exe");
-            if (string.IsNullOrEmpty(adbPath)) return;
-
-            _webStreamRunning = true;
-            _webStreamThread = new Thread(delegate()
+            lock (_mirrorLock)
             {
-                while (_webStreamRunning)
+                StopWebMirror();
+                string adbPath = FindExecutable("adb.exe");
+                if (string.IsNullOrEmpty(adbPath))
+                {
+                    _lastMessage = "Không tìm thấy adb.exe.";
+                    return false;
+                }
+                _webStop = new CancellationTokenSource();
+                var token = _webStop.Token;
+                _webStreamSerial = serial;
+                _webStreamConnecting = true;
+                _lastMessage = "Đang chờ hình từ ADB...";
+                _webStreamThread = new Thread(delegate()
                 {
                     try
                     {
-                        int w, h;
-                        byte[] jpg = CaptureJpegViaAdb(adbPath, serial, out w, out h);
-                        if (jpg != null && jpg.Length > 0 && onFrame != null)
+                        while (!token.IsCancellationRequested)
                         {
+                            int w, h;
+                            byte[] jpg = CaptureJpegViaAdb(adbPath, serial, token, out w, out h);
                             uint ts = (uint)(Environment.TickCount & 0x7FFFFFFF);
                             byte[] pkt = Protocol.PackMediaFrame(Protocol.FRAME_PHONE_MIRROR, w, h, ts, jpg);
+                            token.ThrowIfCancellationRequested();
+                            if (_webStreamConnecting)
+                            {
+                                _lastMessage = "Đang chiếu hình từ ADB.";
+                                _webStreamRunning = true;
+                                _webStreamConnecting = false;
+                            }
                             onFrame(pkt);
+                            if (token.WaitHandle.WaitOne(80)) break;
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        Thread.Sleep(300);
+                        if (!token.IsCancellationRequested) _lastMessage = "Không nhận được hình ADB: " + ex.Message;
                     }
-                    Thread.Sleep(80);
-                }
-            });
-            _webStreamThread.IsBackground = true;
-            _webStreamThread.Start();
+                    finally
+                    {
+                        _webStreamSerial = "";
+                        _webStreamRunning = false;
+                        _webStreamConnecting = false;
+                        try { if (onStopped != null) onStopped(); }
+                        catch (Exception ex) { _lastMessage = ex.Message; }
+                    }
+                });
+                _webStreamThread.IsBackground = true;
+                _webStreamThread.Start();
+                return true;
+            }
         }
 
         public void StopWebMirror()
         {
-            _webStreamRunning = false;
+            lock (_mirrorLock)
+            {
+                if (_webStop == null) return;
+                _webStop.Cancel();
+                if (_webStreamThread != Thread.CurrentThread) _webStreamThread.Join();
+                _webStop.Dispose();
+                _webStop = null;
+                _webStreamThread = null;
+                _webStreamSerial = "";
+                _webStreamRunning = false;
+                _webStreamConnecting = false;
+                _lastMessage = "Đã dừng chiếu hình ADB.";
+            }
         }
 
-        public void StopScrcpy()
+        public bool StopScrcpy()
         {
-            try
+            lock (_scrcpyLock)
             {
-                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                if (_scrcpyProcess == null) return true;
+                try
                 {
-                    _scrcpyProcess.Kill();
+                    if (!_scrcpyProcess.HasExited) _scrcpyProcess.Kill();
+                    if (!_scrcpyProcess.WaitForExit(1500)) throw new TimeoutException();
+                    _scrcpyProcess.Dispose();
+                    _scrcpyProcess = null;
+                    _scrcpySerial = null;
+                    _lastMessage = "Đã dừng scrcpy.";
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastMessage = "Không dừng được scrcpy: " + ex.Message;
+                    return false;
                 }
             }
-            catch { }
-            _scrcpyProcess = null;
         }
 
         public bool TryGetScrcpyWindow(out IntPtr hwnd)
         {
+            return TryGetScrcpyWindow(null, out hwnd);
+        }
+
+        public bool TryGetScrcpyWindow(string serial, out IntPtr hwnd)
+        {
             hwnd = IntPtr.Zero;
-            try
+            lock (_scrcpyLock)
             {
-                if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                if (!string.IsNullOrEmpty(serial) && serial != _scrcpySerial) return false;
+                try
                 {
-                    _scrcpyProcess.Refresh();
-                    hwnd = _scrcpyProcess.MainWindowHandle;
-                    return hwnd != IntPtr.Zero;
+                    if (_scrcpyProcess != null && !_scrcpyProcess.HasExited)
+                    {
+                        _scrcpyProcess.Refresh();
+                        hwnd = _scrcpyProcess.MainWindowHandle;
+                        return hwnd != IntPtr.Zero;
+                    }
                 }
+                catch { }
+                return false;
             }
-            catch { }
-            return false;
         }
 
         public string DisconnectDevice(string serial)
         {
+            bool ok;
+            return DisconnectDevice(serial, out ok);
+        }
+
+        public string DisconnectDevice(string serial, out bool ok)
+        {
             StopWebMirror();
-            StopScrcpy();
-            string adbPath = FindExecutable("adb.exe");
-            if (string.IsNullOrEmpty(adbPath))
+            ok = StopScrcpy();
+            if (!ok) return _lastMessage;
+            if (!string.IsNullOrEmpty(serial) && IsWireless(serial))
             {
-                _lastMessage = "Đã dừng điều khiển.";
-                return _lastMessage;
-            }
-            if (!string.IsNullOrEmpty(serial) && serial.Contains(":"))
-            {
-                string res = RunCommand(adbPath, string.Format("disconnect \"{0}\"", serial.Trim()), 4000);
-                _lastMessage = string.IsNullOrEmpty(res.Trim()) ? "Đã ngắt kết nối ADB Wi-Fi." : res.Trim();
+                string adbPath = FindExecutable("adb.exe");
+                ok = false;
+                if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
+                string res;
+                ok = ProcessRunner.TryRun(adbPath, string.Format("disconnect \"{0}\"", serial.Trim()), 4000, out res)
+                    && res.TrimStart().StartsWith("disconnected", StringComparison.OrdinalIgnoreCase);
+                _lastMessage = string.IsNullOrWhiteSpace(res) ? "Chưa xác nhận ngắt kết nối ADB." : res.Trim();
                 return _lastMessage;
             }
             _lastMessage = "Đã dừng chế độ điều khiển. (Nếu cắm cáp USB, có thể rút cáp hoặc chọn thiết bị khác).";
@@ -416,8 +538,7 @@ namespace NexLink.Core
             Size sz = GetScreenSize(adbPath, serial);
             int x = Math.Max(0, Math.Min(sz.Width - 1, (int)Math.Round(normX * sz.Width)));
             int y = Math.Max(0, Math.Min(sz.Height - 1, (int)Math.Round(normY * sz.Height)));
-            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input tap {0} {1}", x, y));
-            return true;
+            return ExecuteInput(adbPath, SerialArg(serial) + string.Format("shell input tap {0} {1}", x, y));
         }
 
         public bool SendSwipe(string serial, double nx1, double ny1, double nx2, double ny2, int durationMs)
@@ -430,16 +551,14 @@ namespace NexLink.Core
             int x2 = Math.Max(0, Math.Min(sz.Width - 1, (int)Math.Round(nx2 * sz.Width)));
             int y2 = Math.Max(0, Math.Min(sz.Height - 1, (int)Math.Round(ny2 * sz.Height)));
             int dur = Math.Max(80, Math.Min(1500, durationMs));
-            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input swipe {0} {1} {2} {3} {4}", x1, y1, x2, y2, dur));
-            return true;
+            return ExecuteInput(adbPath, SerialArg(serial) + string.Format("shell input swipe {0} {1} {2} {3} {4}", x1, y1, x2, y2, dur));
         }
 
         public bool SendKeyEvent(string serial, int keyCode)
         {
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return false;
-            RunCommandAsync(adbPath, SerialArg(serial) + string.Format("shell input keyevent {0}", keyCode));
-            return true;
+            return ExecuteInput(adbPath, SerialArg(serial) + string.Format("shell input keyevent {0}", keyCode));
         }
 
         public bool SendText(string serial, string text)
@@ -447,17 +566,15 @@ namespace NexLink.Core
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(text)) return false;
             string escaped = EscapeAdbInputText(text);
-            RunCommandAsync(adbPath, SerialArg(serial) + "shell input text \"" + escaped + "\"");
-            return true;
+            return ExecuteInput(adbPath, SerialArg(serial) + "shell input text \"" + escaped + "\"");
         }
 
         public bool OpenUrl(string serial, string url)
         {
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(url)) return false;
-            string safe = url.Trim().Replace("\"", "");
-            RunCommandAsync(adbPath, SerialArg(serial) + "shell am start -a android.intent.action.VIEW -d \"" + safe + "\"");
-            return true;
+            string safe = QuoteShellPath(url.Trim());
+            return ExecuteInput(adbPath, SerialArg(serial) + "shell am start -a android.intent.action.VIEW -d \"" + safe + "\"");
         }
 
         public static string EscapeAdbInputText(string text)
@@ -514,37 +631,53 @@ namespace NexLink.Core
             ok = false;
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
-            string r1 = RunCommand(adbPath, SerialArg(serial) + string.Format("reverse tcp:{0} tcp:{0}", httpPort), 4000);
-            if (httpsPort > 0)
-            {
-                RunCommand(adbPath, SerialArg(serial) + string.Format("reverse tcp:{0} tcp:{0}", httpsPort), 3000);
-            }
-            string listOut = RunCommand(adbPath, SerialArg(serial) + "reverse --list", 2500);
-            ok = listOut.IndexOf("tcp:" + httpPort, StringComparison.OrdinalIgnoreCase) >= 0;
+            string prefix = SerialArg(serial) + "reverse ";
+            _reversePorts = new[] { httpPort, httpsPort };
+            string result;
+            ok = ProcessRunner.TryRun(adbPath, prefix + string.Format("tcp:{0} tcp:{0}", httpPort), 4000, out result)
+                && (httpsPort <= 0 || ProcessRunner.TryRun(adbPath, prefix + string.Format("tcp:{0} tcp:{0}", httpsPort), 3000, out result))
+                && ProcessRunner.TryRun(adbPath, prefix + "--list", 2500, out result)
+                && HasReverse(result, httpPort) && (httpsPort <= 0 || HasReverse(result, httpsPort));
             _lastMessage = ok
-                ? string.Format("Đã mở cầu nối USB 1ms! Trên ĐT mở: http://127.0.0.1:{0}/mobile", httpPort)
-                : ("Không bật được USB reverse: " + r1.Trim());
+                ? string.Format("Đã mở cầu nối USB. Trên ĐT mở: http://127.0.0.1:{0}/mobile", httpPort)
+                : ("Không xác nhận được tất cả cổng USB reverse: " + result.Trim());
             return _lastMessage;
+        }
+
+        private static bool HasReverse(string list, int port)
+        {
+            return Regex.IsMatch(list, @"(?m)(?:^|[ \t])tcp:" + port + @"[ \t]+tcp:" + port + @"[ \t]*\r?$");
+        }
+
+        private static string QuoteShellPath(string value)
+        {
+            return "'" + value.Replace("'", "'\\''").Replace("\"", "\\\"") + "'";
         }
 
         public string GetNewestPhoneMediaPath(string adbPath, string serial)
         {
             if (string.IsNullOrEmpty(adbPath)) return "";
-            string cmd = SerialArg(serial) + "shell \"ls -1t /sdcard/Pictures/Screenshots /sdcard/DCIM/Camera 2>/dev/null | head -n 5\"";
-            string outStr = RunCommand(adbPath, "shell ls -1t /sdcard/Pictures/Screenshots 2>/dev/null", 2500);
-            string pick = PickNewestImageFile("/sdcard/Pictures/Screenshots", outStr);
-            if (!string.IsNullOrEmpty(pick)) return pick;
-            string camStr = RunCommand(adbPath, SerialArg(serial) + "shell ls -1t /sdcard/DCIM/Camera 2>/dev/null", 2500);
-            return PickNewestImageFile("/sdcard/DCIM/Camera", camStr);
+            const string screenshots = "/sdcard/Pictures/Screenshots";
+            const string camera = "/sdcard/DCIM/Camera";
+            string shell = SerialArg(serial) + "shell ";
+            string shot = PickNewestImageFile(screenshots, RunCommand(adbPath, shell + "ls -1t " + screenshots + " 2>/dev/null", 2500));
+            string photo = PickNewestImageFile(camera, RunCommand(adbPath, shell + "ls -1t " + camera + " 2>/dev/null", 2500));
+            if (shot.Length == 0) return photo;
+            if (photo.Length == 0) return shot;
+            string compare = "if [ " + QuoteShellPath(photo) + " -nt " + QuoteShellPath(shot) + " ]; then echo camera; else echo screenshot; fi";
+            string newer = RunCommand(adbPath, shell + "\"" + compare + "\"", 2500);
+            if (string.IsNullOrWhiteSpace(newer)) return "";
+            return newer.Trim() == "camera" ? photo : shot;
         }
 
         public static string PickNewestImageFile(string dir, string lsOutput)
         {
             if (string.IsNullOrEmpty(lsOutput)) return "";
             string[] lines = lsOutput.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < lines.Length && i < 6; i++)
+            for (int i = 0; i < lines.Length; i++)
             {
                 string f = lines[i].Trim();
+                if (f.IndexOfAny(new char[] { '/', '"', '\\' }) >= 0) continue;
                 if (f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
                     f.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ||
                     f.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
@@ -561,7 +694,8 @@ namespace NexLink.Core
             string tmp = Path.Combine(Path.GetTempPath(), "nexlink_pull_" + Guid.NewGuid().ToString("N") + Path.GetExtension(remotePath));
             try
             {
-                RunCommand(adbPath, SerialArg(serial) + string.Format("pull \"{0}\" \"{1}\"", remotePath.Replace("\"", ""), tmp), 8000);
+                string output;
+                if (!ProcessRunner.TryRun(adbPath, SerialArg(serial) + string.Format("pull \"{0}\" \"{1}\"", remotePath.Replace("\"", ""), tmp), 8000, out output)) return null;
                 if (File.Exists(tmp))
                 {
                     FileInfo fi = new FileInfo(tmp);
@@ -581,11 +715,19 @@ namespace NexLink.Core
 
         public string EnableWirelessAdb(string serial)
         {
+            bool ok;
+            return EnableWirelessAdb(serial, out ok);
+        }
+
+        public string EnableWirelessAdb(string serial, out bool ok)
+        {
+            ok = false;
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
-            string res = RunCommand(adbPath, SerialArg(serial) + "tcpip 5555", 5000);
-            string trimmed = res.Trim();
-            if (trimmed.IndexOf("restarting in TCP mode", StringComparison.OrdinalIgnoreCase) >= 0)
+            string res;
+            ok = ProcessRunner.TryRun(adbPath, SerialArg(serial) + "tcpip 5555", 5000, out res)
+                && res.IndexOf("restarting in TCP mode", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (ok)
             {
                 List<string> gws = NetworkHelper.GetWifiGateways();
                 string gwHint = gws.Count > 0 ? (" Nếu ĐT đang phát Hotspot, bấm kết nối " + gws[0] + ":5555!") : "";
@@ -593,15 +735,17 @@ namespace NexLink.Core
             }
             else
             {
-                _lastMessage = trimmed;
+                _lastMessage = string.IsNullOrWhiteSpace(res) ? "Không xác nhận được chế độ TCP/IP." : res.Trim();
             }
             return _lastMessage;
         }
 
-        public static void OpenUsbDriverTools()
+        public static bool OpenUsbDriverTools()
         {
-            try { Process.Start("explorer.exe", "ms-settings:windowsupdate-optionalupdates"); } catch { }
-            try { Process.Start("devmgmt.msc"); } catch { }
+            bool ok = true;
+            try { using (Process.Start("explorer.exe", "ms-settings:windowsupdate-optionalupdates")) { } } catch { ok = false; }
+            try { using (Process.Start("devmgmt.msc")) { } } catch { ok = false; }
+            return ok;
         }
 
         public string ConnectWirelessAdb(string hostPort, out bool ok)
@@ -611,9 +755,10 @@ namespace NexLink.Core
             if (string.IsNullOrEmpty(adbPath)) return "adb.exe not found.";
             if (string.IsNullOrEmpty(hostPort)) return "Cần nhập IP:Cổng kết nối.";
             string target = hostPort.Contains(":") ? hostPort.Trim() : (hostPort.Trim() + ":5555");
-            string res = RunCommand(adbPath, string.Format("connect \"{0}\"", target), 6000);
+            string res;
+            bool success = ProcessRunner.TryRun(adbPath, string.Format("connect \"{0}\"", target), 6000, out res);
             _lastMessage = res.Trim();
-            ok = _lastMessage.IndexOf("connected to", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            ok = success && _lastMessage.IndexOf("connected to", StringComparison.OrdinalIgnoreCase) >= 0 &&
                  _lastMessage.IndexOf("cannot connect", StringComparison.OrdinalIgnoreCase) < 0 &&
                  _lastMessage.IndexOf("failed", StringComparison.OrdinalIgnoreCase) < 0;
             return _lastMessage;
@@ -636,9 +781,10 @@ namespace NexLink.Core
             }
             string target = hostPort.Trim().Replace("\"", "");
             string code = pairingCode.Trim().Replace("\"", "");
-            string res = RunCommand(adbPath, string.Format("pair \"{0}\" \"{1}\"", target, code), 8000);
+            string res;
+            bool success = ProcessRunner.TryRun(adbPath, string.Format("pair \"{0}\" \"{1}\"", target, code), 8000, out res);
             _lastMessage = res.Trim();
-            ok = _lastMessage.IndexOf("Successfully paired", StringComparison.OrdinalIgnoreCase) >= 0;
+            ok = success && _lastMessage.IndexOf("Successfully paired", StringComparison.OrdinalIgnoreCase) >= 0;
             return _lastMessage;
         }
 
@@ -717,6 +863,12 @@ namespace NexLink.Core
             return "";
         }
 
+        private static bool IsWireless(string serial)
+        {
+            return serial.Contains(":") || serial.IndexOf("_adb-tls-connect", StringComparison.OrdinalIgnoreCase) >= 0
+                || serial.IndexOf("_adb._tcp", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static List<AdbDeviceInfo> ParseDevices(string adbOutput)
         {
             List<AdbDeviceInfo> list = new List<AdbDeviceInfo>();
@@ -736,9 +888,11 @@ namespace NexLink.Core
                     info.Serial = tokens[0];
                     info.State = tokens[1];
                     info.Model = "Android Device";
-                    info.Transport = tokens[0].Contains(":") ? "Wi-Fi" : "USB";
+                    info.Transport = IsWireless(info.Serial) ? "Wi-Fi" : "USB";
+                    if (info.Serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase)) info.Transport = "Emulator";
                     for (int t = 2; t < tokens.Length; t++)
                     {
+                        if (tokens[t].StartsWith("usb:", StringComparison.OrdinalIgnoreCase)) info.Transport = "USB";
                         if (tokens[t].StartsWith("model:", StringComparison.OrdinalIgnoreCase))
                         {
                             info.Model = tokens[t].Substring(6).Replace('_', ' ');
@@ -750,25 +904,15 @@ namespace NexLink.Core
             return list;
         }
 
-        private static byte[] CaptureJpegViaAdb(string adbPath, string serial, out int outW, out int outH)
+        private static byte[] CaptureJpegViaAdb(string adbPath, string serial, CancellationToken token, out int outW, out int outH)
         {
-            outW = 0;
-            outH = 0;
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = adbPath;
-            psi.Arguments = SerialArg(serial) + "exec-out screencap -p";
-            psi.UseShellExecute = false;
-            psi.RedirectStandardOutput = true;
-            psi.CreateNoWindow = true;
-            using (Process p = Process.Start(psi))
-            using (MemoryStream ms = new MemoryStream())
+            using (MemoryStream inMs = new MemoryStream())
             {
-                p.StandardOutput.BaseStream.CopyTo(ms);
-                p.WaitForExit(3000);
-                byte[] pngBytes = ms.ToArray();
-                if (pngBytes.Length < 100) return null;
-
-                using (MemoryStream inMs = new MemoryStream(pngBytes))
+                string error;
+                if (!ProcessRunner.TryRun(adbPath, SerialArg(serial) + "exec-out screencap -p", 5000, out error, inMs, token))
+                    throw new IOException(error.Trim());
+                if (inMs.Length < 100) throw new InvalidDataException("Ảnh chụp trống.");
+                inMs.Position = 0;
                 using (Image src = Image.FromStream(inMs))
                 {
                     int maxH = 960;
@@ -801,39 +945,17 @@ namespace NexLink.Core
             return string.IsNullOrEmpty(serial) ? "" : string.Format("-s \"{0}\" ", serial);
         }
 
-        private static void RunCommandAsync(string exe, string args)
+        private static bool ExecuteInput(string exe, string args)
         {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                RunCommand(exe, args, 3000);
-            });
+            string output;
+            return ProcessRunner.TryRun(exe, args, 3500, out output)
+                && !Regex.IsMatch(output, @"(?im)^\s*(error[: ]|exception|securityexception|java\.lang\.SecurityException|failed)");
         }
 
         private static string RunCommand(string exe, string args, int timeoutMs)
         {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = exe;
-                psi.Arguments = args;
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
-                psi.CreateNoWindow = true;
-                using (Process p = Process.Start(psi))
-                {
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit(timeoutMs);
-                    return string.IsNullOrEmpty(stdout) ? stderr : stdout;
-                }
-            }
-            catch (Exception ex)
-            {
-                return ex.Message;
-            }
+            string output;
+            return ProcessRunner.TryRun(exe, args, timeoutMs, out output) ? output : "";
         }
     }
 }

@@ -12,9 +12,6 @@ namespace NexLink.Core
         public string Profile { get; set; }
     }
 
-    /// <summary>
-    /// Detects the active foreground Windows app and maps it to a smart Stream Deck profile.
-    /// </summary>
     public static class WindowTracker
     {
         [DllImport("user32.dll")]

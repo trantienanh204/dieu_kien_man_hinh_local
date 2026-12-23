@@ -31,7 +31,6 @@ namespace NexLink.Core
                     string name = nic.Name ?? "";
                     if (desc.Contains("virtual") && !desc.Contains("wi-fi") && !desc.Contains("direct"))
                     {
-                        // Deprioritize or label virtual adapters
                     }
 
                     IPInterfaceProperties props = nic.GetIPProperties();

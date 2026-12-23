@@ -11,9 +11,6 @@ namespace NexLink.Core
         public string Detail { get; set; }
     }
 
-    /// <summary>
-    /// Thread-safe ring buffer of recent security, pairing, and remote control events.
-    /// </summary>
     public class SecurityAuditLog
     {
         private readonly object _lock = new object();

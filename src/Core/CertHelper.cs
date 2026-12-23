@@ -1,87 +1,82 @@
 using System;
-using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace NexLink.Core
 {
-    /// <summary>
-    /// Creates or loads a local self-signed PFX certificate for optional HTTPS/WSS LAN streaming
-    /// (enables getUserMedia / getDisplayMedia on mobile browsers over LAN).
-    /// </summary>
     public static class CertHelper
     {
+        private static X509Certificate2 LoadPfx(string path, string password)
+        {
+            try { return new X509Certificate2(path, password, X509KeyStorageFlags.Exportable); }
+            catch (CryptographicException ex)
+            {
+                // Windows cannot open the user key store when the profile is unavailable.
+                if (ex.HResult != unchecked((int)0x80070002)) throw;
+                return new X509Certificate2(path, password, X509KeyStorageFlags.EphemeralKeySet);
+            }
+        }
+
         public static X509Certificate2 EnsureSelfSignedCert(string dataDir, string[] sanIps, out string error)
         {
             error = null;
             string pfxPath = Path.Combine(dataDir, "nexlink-lan.pfx");
             string password = "nexlink-local-cert";
 
-            if (File.Exists(pfxPath))
-            {
-                try
-                {
-                    X509Certificate2 existing = new X509Certificate2(pfxPath, password, X509KeyStorageFlags.Exportable);
-                    if (existing.NotAfter > DateTime.Now.AddDays(7))
-                    {
-                        return existing;
-                    }
-                }
-                catch { }
-            }
-
+            string tempPath = pfxPath + "." + Guid.NewGuid().ToString("N");
             try
             {
+                var ips = new SortedSet<string>(StringComparer.Ordinal) { IPAddress.Loopback.ToString() };
+                foreach (string ip in sanIps ?? new string[0])
+                {
+                    if (!string.IsNullOrWhiteSpace(ip)) ips.Add(IPAddress.Parse(ip).ToString());
+                }
+                var names = new SubjectAlternativeNameBuilder();
+                names.AddDnsName("localhost");
+                foreach (string ip in ips) names.AddIpAddress(IPAddress.Parse(ip));
+                var san = names.Build();
+                if (File.Exists(pfxPath))
+                {
+                    try
+                    {
+                        var existing = LoadPfx(pfxPath, password);
+                        var oldSan = existing.Extensions[san.Oid.Value];
+                        if (existing.HasPrivateKey && existing.NotBefore <= DateTime.Now && existing.NotAfter > DateTime.Now.AddDays(7)
+                            && oldSan != null && oldSan.RawData.SequenceEqual(san.RawData)) return existing;
+                        existing.Dispose();
+                    }
+                    catch (CryptographicException) { }
+                }
+
                 Directory.CreateDirectory(dataDir);
-                string dnsList = "'localhost','127.0.0.1'";
-                if (sanIps != null)
+                using (var key = RSA.Create(2048))
                 {
-                    for (int i = 0; i < sanIps.Length; i++)
-                    {
-                        if (!string.IsNullOrEmpty(sanIps[i]))
-                        {
-                            dnsList += ",'" + sanIps[i].Replace("'", "") + "'";
-                        }
-                    }
+                    var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    request.CertificateExtensions.Add(san);
+                    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                        new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+                    using (var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(2)))
+                        File.WriteAllBytes(tempPath, cert.Export(X509ContentType.Pfx, password));
                 }
-
-                string script = string.Format(
-                    "$ErrorActionPreference='Stop';" +
-                    "$c = New-SelfSignedCertificate -DnsName @({0}) -CertStoreLocation 'Cert:\\CurrentUser\\My' -FriendlyName 'NexLink Studio LAN' -NotAfter (Get-Date).AddYears(2);" +
-                    "$pw = ConvertTo-SecureString -String '{1}' -Force -AsPlainText;" +
-                    "Export-PfxCertificate -Cert $c -FilePath '{2}' -Password $pw | Out-Null;" +
-                    "Remove-Item -Path ('Cert:\\CurrentUser\\My\\' + $c.Thumbprint) -Force -ErrorAction SilentlyContinue;",
-                    dnsList,
-                    password,
-                    pfxPath.Replace("'", "''")
-                );
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
-                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + script.Replace("\"", "\\\"") + "\"";
-                psi.UseShellExecute = false;
-                psi.RedirectStandardError = true;
-                psi.RedirectStandardOutput = true;
-                psi.CreateNoWindow = true;
-
-                using (Process p = Process.Start(psi))
+                var created = LoadPfx(tempPath, password);
+                try
                 {
-                    string err = p.StandardError.ReadToEnd();
-                    p.WaitForExit(15000);
-                    if (p.ExitCode != 0 || !File.Exists(pfxPath))
-                    {
-                        error = string.IsNullOrEmpty(err) ? "Could not generate self-signed certificate." : err.Trim();
-                        return null;
-                    }
+                    if (File.Exists(pfxPath)) File.Replace(tempPath, pfxPath, null);
+                    else File.Move(tempPath, pfxPath);
+                    return created;
                 }
-
-                return new X509Certificate2(pfxPath, password, X509KeyStorageFlags.Exportable);
+                catch { created.Dispose(); throw; }
             }
             catch (Exception ex)
             {
                 error = ex.Message;
                 return null;
             }
+            finally { try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { } }
         }
     }
 }

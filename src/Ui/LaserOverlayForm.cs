@@ -7,20 +7,22 @@ using System.Windows.Forms;
 
 namespace NexLink.Ui
 {
-    /// <summary>
-    /// Click-through transparent topmost overlay rendering a glowing presentation laser pointer trail.
-    /// </summary>
     public class LaserOverlayForm : Form
     {
         private const int WS_EX_TRANSPARENT = 0x20;
         private const int WS_EX_LAYERED = 0x80000;
         private const int WS_EX_TOOLWINDOW = 0x80;
         private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WS_EX_TOPMOST = 0x8;
+        private const int GWL_EXSTYLE = -20;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern int GetWindowLong(IntPtr hwnd, int index);
 
         private struct TrailPoint
         {
             public Point Pt;
-            public long Tick;
+            public int Tick;
         }
 
         private readonly List<TrailPoint> _trail = new List<TrailPoint>();
@@ -32,7 +34,6 @@ namespace NexLink.Ui
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
-            TopMost = true;
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.Magenta;
             TransparencyKey = Color.Magenta;
@@ -42,26 +43,35 @@ namespace NexLink.Ui
             _fadeTimer.Interval = 40;
             _fadeTimer.Tick += delegate
             {
+                // Windows can lower a non-activating overlay just after its first Show.
+                if (Visible && (GetWindowLong(Handle, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) TopMost = true;
                 bool changed = false;
-                long now = Environment.TickCount;
+                int now = Environment.TickCount;
                 lock (_lock)
                 {
                     for (int i = _trail.Count - 1; i >= 0; i--)
                     {
-                        if (unchecked(now - _trail[i].Tick) > 650)
+                        int lifetime = i == _trail.Count - 1 ? 1500 : 650;
+                        if (unchecked((uint)(now - _trail[i].Tick)) > lifetime)
                         {
                             _trail.RemoveAt(i);
                             changed = true;
                         }
                     }
-                    if (_trail.Count == 0 && Visible)
+                    if (_trail.Count == 0)
                     {
+                        _fadeTimer.Stop();
                         Hide();
                     }
                 }
                 if (changed && Visible) Invalidate();
             };
-            _fadeTimer.Start();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _fadeTimer != null) _fadeTimer.Dispose();
+            base.Dispose(disposing);
         }
 
         protected override CreateParams CreateParams
@@ -83,6 +93,7 @@ namespace NexLink.Ui
 
             if (Bounds != monitorBounds)
             {
+                _trail.Clear();
                 Bounds = monitorBounds;
             }
 
@@ -95,16 +106,29 @@ namespace NexLink.Ui
 
             lock (_lock)
             {
-                _trail.Add(new TrailPoint { Pt = new Point(px, py), Tick = Environment.TickCount });
+                var point = new TrailPoint { Pt = new Point(px, py), Tick = Environment.TickCount };
+                int last = _trail.Count - 1;
+                if (last >= 0 && _trail[last].Pt == point.Pt)
+                {
+                    _trail[last] = point;
+                    return;
+                }
+                _trail.Add(point);
                 if (_trail.Count > 24) _trail.RemoveAt(0);
             }
 
-            if (!Visible) Show();
+            if (!Visible)
+            {
+                Show();
+                TopMost = true;
+            }
+            _fadeTimer.Start();
             Invalidate();
         }
 
         public void ClearLaser()
         {
+            _fadeTimer.Stop();
             lock (_lock) { _trail.Clear(); }
             if (Visible) Hide();
         }
@@ -129,7 +153,7 @@ namespace NexLink.Ui
             }
 
             Point head = copy[copy.Count - 1].Pt;
-            using (Brush glow = new SolidBrush(Color.FromArgb(140, _laserColor.R, _laserColor.G, _laserColor.B)))
+            using (Brush glow = new SolidBrush(_laserColor))
             {
                 e.Graphics.FillEllipse(glow, head.X - 14, head.Y - 14, 28, 28);
             }
@@ -142,67 +166,70 @@ namespace NexLink.Ui
 
     public class LaserController : IDisposable
     {
+        private readonly object _gate = new object();
         private Thread _uiThread;
         private LaserOverlayForm _form;
-        private readonly ManualResetEvent _ready = new ManualResetEvent(false);
-        private volatile bool _disposed = false;
+        private string _owner;
+        private bool _disposed;
 
         private void EnsureStarted()
         {
-            if (_uiThread != null || _disposed) return;
+            if (_uiThread != null) return;
             _uiThread = new Thread(delegate()
             {
-                _form = new LaserOverlayForm();
-                IntPtr forceHandle = _form.Handle;
-                _ready.Set();
-                Application.Run();
+                using (var form = new LaserOverlayForm())
+                {
+                    IntPtr handle = form.Handle;
+                    lock (_gate)
+                    {
+                        if (_disposed) return;
+                        _form = form;
+                        Monitor.PulseAll(_gate);
+                    }
+                    Application.Run();
+                }
             });
             _uiThread.SetApartmentState(ApartmentState.STA);
             _uiThread.IsBackground = true;
             _uiThread.Start();
-            _ready.WaitOne(2000);
         }
 
-        public void ShowLaser(double normX, double normY, Rectangle bounds, string color)
+        public void ShowLaser(string owner, double x, double y, Rectangle bounds, string color, bool hold)
         {
-            if (_disposed) return;
-            EnsureStarted();
-            if (_form != null && !_form.IsDisposed)
+            lock (_gate)
             {
-                try
+                if (_disposed || (hold && _owner != owner)) return;
+                EnsureStarted();
+                if (_form == null) Monitor.Wait(_gate, 2000);
+                if (_disposed || _form == null) return;
+                bool changed = _owner != owner;
+                _owner = owner;
+                _form.BeginInvoke(new Action(delegate
                 {
-                    _form.BeginInvoke(new Action(delegate { _form.PushPoint(normX, normY, bounds, color); }));
-                }
-                catch { }
+                    if (changed) _form.ClearLaser();
+                    _form.PushPoint(x, y, bounds, color);
+                }));
             }
         }
 
-        public void HideLaser()
+        public void HideLaser(string owner)
         {
-            if (_form != null && !_form.IsDisposed)
+            lock (_gate)
             {
-                try
-                {
-                    _form.BeginInvoke(new Action(delegate { _form.ClearLaser(); }));
-                }
-                catch { }
+                if (_disposed || _owner != owner || _form == null) return;
+                _owner = null;
+                _form.BeginInvoke(new Action(_form.ClearLaser));
             }
         }
 
         public void Dispose()
         {
-            _disposed = true;
-            if (_form != null && !_form.IsDisposed)
+            lock (_gate)
             {
-                try
-                {
-                    _form.BeginInvoke(new Action(delegate
-                    {
-                        _form.Close();
-                        Application.ExitThread();
-                    }));
-                }
-                catch { }
+                if (_disposed) return;
+                _disposed = true;
+                Monitor.PulseAll(_gate);
+                if (_form != null) _form.BeginInvoke(new Action(Application.ExitThread));
             }
         }
     }

@@ -18,16 +18,12 @@ namespace NexLink.Core
         public long CapturedMonoMs;
     }
 
-    /// <summary>
-    /// Bounded 30-second Replay Ring Buffer exporting valid Motion-JPEG AVI files + Privacy Mode wipe.
-    /// Also provides Studio two-angle PiP composition helper.
-    /// </summary>
     public class ReplayBufferService
     {
         private readonly object _lock = new object();
         private readonly List<ReplayFrameEntry> _frames = new List<ReplayFrameEntry>();
         private long _totalBytes = 0;
-        private readonly long _maxBytes;
+        private long _maxBytes;
         private readonly int _windowMs;
         private volatile bool _enabled = true;
         private volatile bool _privacyPaused = false;
@@ -45,6 +41,39 @@ namespace NexLink.Core
         public long BufferedBytes { get { lock (_lock) { return _totalBytes; } } }
         public int BufferedFrames { get { lock (_lock) { return _frames.Count; } } }
         public int SavedCount { get { return _savedCount; } }
+
+        private int ExportStartLocked()
+        {
+            int last = _frames.Count - 1, start = last;
+            while (start > 0 && _frames[start - 1].Width == _frames[last].Width &&
+                   _frames[start - 1].Height == _frames[last].Height) start--;
+            return start;
+        }
+
+        public Dictionary<string, object> GetStatus()
+        {
+            lock (_lock)
+            {
+                PruneExpiredLocked(NowMonoMs(), 0, false);
+                int start = ExportStartLocked();
+                long ms = start < 0 ? 0 : _frames[_frames.Count - 1].TickMs - _frames[start].TickMs;
+                return new Dictionary<string, object> {
+                    { "enabled", Enabled }, { "privacyPaused", PrivacyPaused },
+                    { "bufferedSeconds", Math.Round(ms / 1000.0, 1) },
+                    { "bufferedFrames", _frames.Count }, { "bufferedMB", Math.Round(_totalBytes / 1048576.0, 1) },
+                    { "savedCount", SavedCount }
+                };
+            }
+        }
+
+        public void SetMaxBytes(long maxBytes)
+        {
+            lock (_lock)
+            {
+                _maxBytes = Math.Max(1024, maxBytes);
+                PruneExpiredLocked(NowMonoMs(), 0, false);
+            }
+        }
 
         public void SetEnabled(bool enabled)
         {
@@ -88,7 +117,7 @@ namespace NexLink.Core
                 if (old != null) _totalBytes -= old.Length;
                 _frames.RemoveAt(0);
             }
-            while (_frames.Count > 1 && _totalBytes > _maxBytes)
+            while (_frames.Count > 0 && _totalBytes > _maxBytes)
             {
                 byte[] old = _frames[0].JpegBytes;
                 if (old != null) _totalBytes -= old.Length;
@@ -155,15 +184,8 @@ namespace NexLink.Core
                     error = "Chưa có khung hình nào còn hiệu lực trong bộ đệm Replay.";
                     return null;
                 }
-                snapshot = new List<ReplayFrameEntry>(_frames.Count);
-                int targetW = _frames[_frames.Count - 1].Width;
-                int targetH = _frames[_frames.Count - 1].Height;
-                int startIdx = _frames.Count - 1;
-                while (startIdx > 0 && _frames[startIdx - 1].Width == targetW && _frames[startIdx - 1].Height == targetH)
-                {
-                    startIdx--;
-                }
-                for (int i = startIdx; i < _frames.Count; i++) snapshot.Add(_frames[i]);
+                int start = ExportStartLocked();
+                snapshot = _frames.GetRange(start, _frames.Count - start);
             }
 
             try
@@ -172,8 +194,10 @@ namespace NexLink.Core
                 int seq = System.Threading.Interlocked.Increment(ref _savedCount);
                 string fileName = "replay_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + seq + ".avi";
                 string fullPath = Path.Combine(outputDir, fileName);
-                int fps = EstimateFps(snapshot);
-                WriteMjpegAvi(fullPath, snapshot, fps);
+                long duration = snapshot[snapshot.Count - 1].TickMs - snapshot[0].TickMs;
+                // AVI stores a rational timebase. Keep even sub-1 fps recordings in real time.
+                uint interval = duration > 0 ? (uint)Math.Max(1, Math.Round(duration * 1000.0 / snapshot.Count)) : 100000;
+                WriteTimedAvi(fullPath, snapshot, interval);
                 frameCount = snapshot.Count;
                 return fileName;
             }
@@ -184,24 +208,19 @@ namespace NexLink.Core
             }
         }
 
-        private static int EstimateFps(List<ReplayFrameEntry> frames)
+        public static void WriteMjpegAvi(string filePath, List<ReplayFrameEntry> frames, int fps)
         {
-            if (frames.Count < 2) return 10;
-            long spanMs = Math.Max(500, frames[frames.Count - 1].TickMs - frames[0].TickMs);
-            int est = (int)Math.Round((frames.Count * 1000.0) / spanMs);
-            return Math.Max(4, Math.Min(30, est));
+            WriteTimedAvi(filePath, frames, (uint)Math.Max(1, 1000000 / Math.Max(1, fps)));
         }
 
-        public static void WriteMjpegAvi(string filePath, List<ReplayFrameEntry> frames, int fps)
+        private static void WriteTimedAvi(string filePath, List<ReplayFrameEntry> frames, uint usPerFrame)
         {
             int width = frames[frames.Count - 1].Width;
             int height = frames[frames.Count - 1].Height;
-            uint usPerFrame = (uint)(1000000 / Math.Max(1, fps));
 
             using (FileStream fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None))
             using (BinaryWriter bw = new BinaryWriter(fs))
             {
-                // Pre-calculate movi size
                 uint moviDataLen = 4; // "movi"
                 uint maxJpg = 0;
                 for (int i = 0; i < frames.Count; i++)
@@ -220,7 +239,6 @@ namespace NexLink.Core
                 bw.Write(riffPayloadSize);
                 WriteFourCc(bw, "AVI ");
 
-                // LIST 'hdrl'
                 WriteFourCc(bw, "LIST");
                 bw.Write(hdrlListSize);
                 WriteFourCc(bw, "hdrl");
@@ -229,7 +247,7 @@ namespace NexLink.Core
                 WriteFourCc(bw, "avih");
                 bw.Write((uint)56);
                 bw.Write(usPerFrame);
-                bw.Write((uint)(maxJpg * fps));
+                bw.Write((uint)Math.Min(uint.MaxValue, maxJpg * 1000000.0 / usPerFrame));
                 bw.Write((uint)0);
                 bw.Write((uint)0x10); // AVIF_HASINDEX
                 bw.Write((uint)frames.Count);
@@ -240,7 +258,6 @@ namespace NexLink.Core
                 bw.Write((uint)height);
                 bw.Write((uint)0); bw.Write((uint)0); bw.Write((uint)0); bw.Write((uint)0);
 
-                // LIST 'strl'
                 uint strlPayload = 4 + (8 + 56) + (8 + 40);
                 WriteFourCc(bw, "LIST");
                 bw.Write(strlPayload);
@@ -255,8 +272,8 @@ namespace NexLink.Core
                 bw.Write((ushort)0); // priority
                 bw.Write((ushort)0); // language
                 bw.Write((uint)0); // initial frames
-                bw.Write((uint)1); // scale
-                bw.Write((uint)fps); // rate
+                bw.Write(usPerFrame); // scale
+                bw.Write(1000000u); // rate
                 bw.Write((uint)0); // start
                 bw.Write((uint)frames.Count); // length
                 bw.Write(maxJpg);
@@ -276,7 +293,6 @@ namespace NexLink.Core
                 bw.Write((uint)(width * height * 3));
                 bw.Write(0); bw.Write(0); bw.Write((uint)0); bw.Write((uint)0);
 
-                // LIST 'movi'
                 WriteFourCc(bw, "LIST");
                 bw.Write(moviDataLen);
                 WriteFourCc(bw, "movi");
@@ -299,7 +315,6 @@ namespace NexLink.Core
                     curOffset += 8 + (((uint)jpg.Length + 1u) & ~1u);
                 }
 
-                // 'idx1'
                 WriteFourCc(bw, "idx1");
                 bw.Write(idxLen);
                 for (int i = 0; i < frames.Count; i++)
@@ -318,10 +333,6 @@ namespace NexLink.Core
             bw.Write(b, 0, 4);
         }
 
-        /// <summary>
-        /// Renders a clean two-angle Studio PiP JPEG from Laptop Screen + optional Phone Camera JPEG.
-        /// If cameraDisconnected is true and mode includes camera, draws an explicit disconnected badge cleanly.
-        /// </summary>
         public static byte[] ComposeStudioFrame(byte[] screenJpeg, byte[] camJpeg, string studioMode, bool camOnline, ImageCodecInfo jpegCodec)
         {
             string mode = (studioMode ?? "both").ToLowerInvariant();

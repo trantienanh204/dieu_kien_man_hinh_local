@@ -108,7 +108,7 @@
       <canvas id="pcCanvas"></canvas>
       <div class="pc-wait" id="pcWait">
         <div style="font-size:32px;">🖥️</div>
-        <div id="pcWaitText">Đang kết nối luồng hình từ Laptop...</div>
+        <div id="pcWaitText">Đang chờ hình từ máy tính…</div>
       </div>
     </div>
 
@@ -117,7 +117,7 @@
       <div class="cam-badge" id="camBadge">📱 Camera ĐT</div>
       <div class="cam-offline" id="camOffline">
         <div class="cam-offline-icon">📷</div>
-        <div class="cam-offline-title" id="camOfflineTitle">Chưa có Camera điện thoại</div>
+        <div class="cam-offline-title" id="camOfflineTitle">Chưa bật camera</div>
         <div class="cam-offline-sub" id="camOfflineSub">Mở chế độ Chiếu trên điện thoại để ghép hình PiP</div>
       </div>
     </div>
@@ -126,6 +126,7 @@
       <button class="hud-btn" data-mode="screen" id="hudScreen">🖥️ Chỉ MH</button>
       <button class="hud-btn" data-mode="cam" id="hudCam">📷 Chỉ Cam</button>
       <button class="hud-btn active" data-mode="both" id="hudBoth">🎬 Cả hai</button>
+      <span id="hudError" role="alert"></span>
       <button class="hud-btn" id="hudFullscreen">⛶</button>
     </div>
   </div>
@@ -147,7 +148,10 @@
       var camCtx = null;
       var studioMode = "both"; // screen | cam | both
       var camOnline = false;
-      var camHadSignal = false;
+      var pcEpoch = 0;
+      var pcPaused = false;
+      var pcWaitText = document.getElementById("pcWaitText");
+      var waitingMessage = pcWaitText.textContent;
       var camEpoch = 0;
       var camStopped = false;
       var lastCamAt = 0;
@@ -170,6 +174,15 @@
           var b = document.getElementById(id);
           if (b) b.classList.toggle("active", b.getAttribute("data-mode") === mode);
         });
+      }
+
+      function clearPcFrame(message) {
+        pcEpoch++;
+        pendingPcFull = null;
+        pendingPcTiles = [];
+        if (pcCtx) pcCtx.clearRect(0, 0, pcCanvas.width, pcCanvas.height);
+        pcWaitText.textContent = message;
+        pcWait.style.display = "flex";
       }
 
       function clearCamFrame(reasonTitle, reasonSub) {
@@ -202,18 +215,19 @@
 
       function pumpPc() {
         if (decodingPc) return;
+        var epoch = pcEpoch;
         if (pendingPcFull) {
           var b = pendingPcFull; pendingPcFull = null; decodingPc = true;
           decodeBlob(b, function (bmp) {
             decodingPc = false;
-            if (bmp) {
+            if (bmp && epoch === pcEpoch) {
               var w = bmp.width, h = bmp.height;
               if (pcCanvas.width !== w || pcCanvas.height !== h) { pcCanvas.width = w; pcCanvas.height = h; pcCtx = null; }
               pcCtx = pcCtx || pcCanvas.getContext("2d", { alpha: false }) || pcCanvas.getContext("2d");
               pcCtx.drawImage(bmp, 0, 0);
-              if (bmp.close) { try { bmp.close(); } catch (e) {} }
               pcWait.style.display = "none";
             }
+            if (bmp && bmp.close) bmp.close();
             pumpPc();
           });
           return;
@@ -222,14 +236,13 @@
           var t = pendingPcTiles.shift(); decodingPc = true;
           decodeBlob(t.bytes, function (bmp) {
             decodingPc = false;
-            if (bmp) {
+            if (bmp && epoch === pcEpoch) {
               var tw = t.fullW || bmp.width, th = t.fullH || bmp.height;
               if (pcCanvas.width !== tw || pcCanvas.height !== th) { pcCanvas.width = tw; pcCanvas.height = th; pcCtx = null; }
               pcCtx = pcCtx || pcCanvas.getContext("2d", { alpha: false }) || pcCanvas.getContext("2d");
               pcCtx.drawImage(bmp, t.tx, t.ty, t.tw, t.th);
-              if (bmp.close) { try { bmp.close(); } catch (e) {} }
-              pcWait.style.display = "none";
             }
+            if (bmp && bmp.close) bmp.close();
             pumpPc();
           });
         }
@@ -254,7 +267,6 @@
             camCtx.drawImage(bmp, 0, 0);
             if (bmp.close) { try { bmp.close(); } catch (e) {} }
             camOnline = true;
-            camHadSignal = true;
             lastCamAt = performance.now();
             camOffline.style.display = "none";
             camBadge.style.display = "block";
@@ -265,37 +277,54 @@
 
       setInterval(function () {
         if (camOnline && (performance.now() - lastCamAt > 3000)) {
-          clearCamFrame("Camera mất kết nối", "Đã ngắt kết nối Wi-Fi — màn hình Laptop vẫn đang phát.");
+          clearCamFrame("Camera mất kết nối", "Chưa nhận được hình mới.");
         }
       }, 600);
 
       function connect() {
+        var stopped = false;
         var proto = location.protocol === "https:" ? "wss://" : "ws://";
         ws = new WebSocket(proto + location.host + "/ws?role=stage&device=StageOutput");
         ws.binaryType = "arraybuffer";
-        ws.onclose = function () { setTimeout(connect, 1400); };
+        ws.onclose = function () {
+          pcPaused = false;
+          clearPcFrame(stopped ? "NexLink đã thoát" : waitingMessage);
+          if (stopped) {
+            clearCamFrame("NexLink đã thoát", "Bạn có thể đóng cửa sổ này.");
+            return;
+          }
+          clearCamFrame("Mất kết nối máy chủ", "Đang thử kết nối lại...");
+          setTimeout(connect, 1400);
+        };
         ws.onmessage = function (ev) {
           if (typeof ev.data === "string") {
             var msg = JSON.parse(ev.data);
+            if (msg.type === "app_exiting") stopped = true;
+            if ((msg.type === "welcome" || msg.type === "status") && typeof msg.status?.stream?.paused === "boolean") {
+              var paused = msg.status.stream.paused;
+              if (pcPaused !== paused) {
+                pcPaused = paused;
+                clearPcFrame(paused ? "Đã tạm dừng chiếu" : waitingMessage);
+                if (!paused) ws.send(JSON.stringify({ type: "request_keyframe" }));
+              }
+            }
             if (msg.type === "welcome" && msg.status) {
               if (msg.status.studioMode) applyStudioMode(msg.status.studioMode);
-              if (!msg.status.camOnline && camHadSignal) {
-                clearCamFrame("Camera mất kết nối", "Mất tín hiệu từ điện thoại — khung hình Laptop vẫn chạy.");
-              }
+              if (!msg.status.camOnline) clearCamFrame("Chưa bật camera", "Đang chờ hình từ điện thoại.");
             } else if (msg.type === "studio_mode") {
               applyStudioMode(msg.mode);
             } else if (msg.type === "phone_mirror_meta") {
               if (!msg.active) {
-                clearCamFrame("Camera mất kết nối", "Luồng Camera/ĐT đã dừng.");
+                clearCamFrame("Camera mất kết nối", "Điện thoại đã dừng chiếu.");
               } else {
-                camStopped = false;
-                camOffline.style.display = "none";
+                clearCamFrame("Đang chờ hình", "Chưa nhận được khung hình từ điện thoại.");
                 camBadge.textContent = msg.source === "screen" ? "📲 Màn hình ĐT" : "📷 Camera ĐT";
               }
             }
             return;
           }
           var buf = new Uint8Array(ev.data);
+          if (pcPaused && (buf[0] === 0x01 || buf[0] === 0x04)) return;
           if (buf.length > 9 && buf[0] === 0x01) {
             pendingPcTiles = [];
             pendingPcFull = buf.subarray(9);
@@ -336,14 +365,22 @@
       ["hudScreen", "hudCam", "hudBoth"].forEach(function (id) {
         var btn = document.getElementById(id);
         if (!btn) return;
-        btn.onclick = function () {
+        btn.onclick = async function () {
           var mode = btn.getAttribute("data-mode");
-          fetch("/api/studio/mode", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode: mode })
-          });
-          applyStudioMode(mode);
+          var error = document.getElementById("hudError");
+          error.textContent = "";
+          try {
+            var response = await fetch("/api/studio/mode", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: mode })
+            });
+            var result = await response.json();
+            if (!response.ok || result.ok !== true) throw new Error(result.error || "HTTP " + response.status);
+            applyStudioMode(result.mode || mode);
+          } catch (err) {
+            error.textContent = "Không đổi được chế độ. " + err.message;
+          }
         };
       });
       document.getElementById("hudFullscreen").onclick = function () {

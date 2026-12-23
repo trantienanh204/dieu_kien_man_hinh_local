@@ -20,9 +20,6 @@ namespace NexLink.Core
         public bool IsPrimary { get; set; }
     }
 
-    /// <summary>
-    /// High-speed Windows screen capture with cursor rendering, scaling, and JPEG encoding.
-    /// </summary>
     public class ScreenStreamer : IDisposable
     {
         private const int SRCCOPY = 0x00CC0020;
@@ -131,6 +128,7 @@ namespace NexLink.Core
         private Bitmap _scaledBmp;
         private MemoryStream _encodeStream;
         private byte[] _hashRowBuf;
+        private ulong[] _hashWords;
         private int _motionStreak = 0;
         private bool _needsSharpSettle = false;
         private int _congestionLevel = 0;
@@ -144,10 +142,11 @@ namespace NexLink.Core
         private int _targetBmpH = 0;
         private DateTime _targetBmpUtc = DateTime.MinValue;
 
-        public void ReportSendLatencyMs(long sendMs, int packetBytes)
+        public bool AdjustingQuality { get { return _congestionLevel > 0; } }
+
+        public void ReportSendLatencyMs(long sendMs, long now)
         {
-            long now = Environment.TickCount & 0x7FFFFFFF;
-            if (sendMs > 32 || packetBytes > 155000)
+            if (sendMs > 32)
             {
                 _congestionLevel = Math.Min(3, _congestionLevel + 1);
                 _congestionUntilTick = now + 3500;
@@ -327,6 +326,7 @@ namespace NexLink.Core
                 }
                 catch { }
             }
+            if (_pinWindowEnabled) return Rectangle.Empty;
 
             Rectangle mon = GetActiveMonitorBounds();
             if (!_focusActiveWindow) return mon;
@@ -368,6 +368,7 @@ namespace NexLink.Core
             if (!GetCursorInfo(ref pci)) return false;
 
             Rectangle b = GetActiveCaptureBounds();
+            if (b.IsEmpty) return false;
             nx = Math.Max(0.0, Math.Min(1.0, (double)(pci.ptScreenPos.x - b.Left) / Math.Max(1, b.Width - 1)));
             ny = Math.Max(0.0, Math.Min(1.0, (double)(pci.ptScreenPos.y - b.Top) / Math.Max(1, b.Height - 1)));
             return true;
@@ -587,8 +588,8 @@ namespace NexLink.Core
                         ty = (minR * dstH) / GRID_ROWS;
                         int x2 = ((maxC + 1) * dstW) / GRID_COLS;
                         int y2 = ((maxR + 1) * dstH) / GRID_ROWS;
-                        tw = Math.Max(16, Math.Min(dstW - tx, x2 - tx));
-                        th = Math.Max(16, Math.Min(dstH - ty, y2 - ty));
+                        tw = x2 - tx;
+                        th = y2 - ty;
                         isTilePatch = true;
                         _tileFrames++;
                         using (Bitmap patch = targetBmp.Clone(new Rectangle(tx, ty, tw, th), PixelFormat.Format24bppRgb))
@@ -681,32 +682,37 @@ namespace NexLink.Core
             ulong[] hashes = new ulong[cols * rows];
             for (int i = 0; i < hashes.Length; i++) hashes[i] = 14695981039346656037UL;
 
-            BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            int width = bmp.Width, height = bmp.Height;
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
             try
             {
                 int stride = Math.Abs(data.Stride);
-                int rowStep = Math.Max(1, bmp.Height / 64);
                 if (_hashRowBuf == null || _hashRowBuf.Length < stride)
                 {
                     _hashRowBuf = new byte[stride];
+                    _hashWords = new ulong[(stride + 7) / 8];
                 }
-                for (int y = 0; y < bmp.Height; y += rowStep)
+                for (int y = 0; y < height; y++)
                 {
-                    int gr = Math.Min(rows - 1, (y * rows) / Math.Max(1, bmp.Height));
+                    // Match the integer boundaries used to crop each outgoing patch.
+                    int gr = ((y + 1) * rows - 1) / height;
                     IntPtr ptr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
                     Marshal.Copy(ptr, _hashRowBuf, 0, stride);
-                    for (int x = 0; x < bmp.Width; x += 12)
+                    Buffer.BlockCopy(_hashRowBuf, 0, _hashWords, 0, stride);
+                    for (int gc = 0; gc < cols; gc++)
                     {
-                        int gc = Math.Min(cols - 1, (x * cols) / Math.Max(1, bmp.Width));
-                        int bOff = x * 3;
-                        if (bOff + 2 < stride)
-                        {
-                            ulong h = hashes[gr * cols + gc];
-                            h ^= _hashRowBuf[bOff]; h *= 1099511628211UL;
-                            h ^= _hashRowBuf[bOff + 1]; h *= 1099511628211UL;
-                            h ^= _hashRowBuf[bOff + 2]; h *= 1099511628211UL;
-                            hashes[gr * cols + gc] = h;
-                        }
+                        int begin = (gc * width / cols) * 3;
+                        int end = ((gc + 1) * width / cols) * 3;
+                        int idx = gr * cols + gc;
+                        ulong h = hashes[idx];
+                        int pos = begin;
+                        for (; pos < end && (pos & 7) != 0; pos++)
+                            h = (h ^ _hashRowBuf[pos]) * 1099511628211UL;
+                        for (; pos + 8 <= end; pos += 8)
+                            h = (h ^ _hashWords[pos / 8]) * 1099511628211UL;
+                        for (; pos < end; pos++)
+                            h = (h ^ _hashRowBuf[pos]) * 1099511628211UL;
+                        hashes[idx] = h;
                     }
                 }
             }

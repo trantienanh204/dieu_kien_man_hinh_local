@@ -43,13 +43,6 @@ namespace NexLink.Core
 
     public delegate void ExtendedDisplayEventCallback(string kind, string message, int count);
 
-    /// <summary>
-    /// Pha 1 Hybrid Extended Display Engine:
-    /// - Keeps Mirror and Extend (Secondary Monitor or Pin-Window) cleanly separated
-    /// - OS global hotkeys Ctrl+Alt+M (Shuttle/Pin) & Ctrl+Alt+R (Rescue all windows)
-    /// - Remembers per-device TableDisplayProfile (portrait/landscape, left/right side, large text zoom)
-    /// - Distinguishes Transient Wi-Fi Disconnect (preserves layout) vs Explicit User Stop (rescues windows)
-    /// </summary>
     public class ExtendedDisplayService : IDisposable
     {
         private const int MOD_ALT = 0x0001;
@@ -221,7 +214,8 @@ namespace NexLink.Core
         private void HandleShuttleHotkey()
         {
             string summary;
-            ShuttleActiveWindow(out summary);
+            try { ShuttleActiveWindow(out summary); }
+            catch (IOException ex) { summary = ex.Message; }
             if (_onEvent != null) _onEvent("shuttle", summary, 1);
         }
 
@@ -247,7 +241,7 @@ namespace NexLink.Core
                         DeviceKey = key,
                         DisplayMode = _displayMode,
                         Orientation = "portrait",
-                        DeskSide = _edgeSwitch != null ? _edgeSwitch.Edge : "right",
+                        DeskSide = _edgeSwitch != null ? _edgeSwitch.DefaultEdge : "right",
                         ReadingPreset = "fit",
                         ZoomScale = 1.0,
                         LastUpdatedUtcMs = 0
@@ -264,11 +258,8 @@ namespace NexLink.Core
             TableDisplayProfile saved;
             lock (_lock)
             {
-                TableDisplayProfile p;
-                if (!_profiles.TryGetValue(key, out p))
-                {
-                    p = new TableDisplayProfile { DeviceKey = key };
-                }
+                TableDisplayProfile old;
+                TableDisplayProfile p = _profiles.TryGetValue(key, out old) ? CloneProfile(old) : new TableDisplayProfile { DeviceKey = key };
                 if (!string.IsNullOrEmpty(displayMode))
                 {
                     p.DisplayMode = string.Equals(displayMode, "extend", StringComparison.OrdinalIgnoreCase) ? "extend" : "mirror";
@@ -283,15 +274,14 @@ namespace NexLink.Core
                 if (p.ReadingPreset == "large_text" && zoomScale <= 1.05) zoomScale = 1.45;
                 p.ZoomScale = Math.Max(0.8, Math.Min(3.5, zoomScale <= 0 ? 1.0 : zoomScale));
                 p.LastUpdatedUtcMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-                _profiles[key] = p;
+                SaveProfile(p);
                 _activeDeviceKey = key;
                 saved = CloneProfile(p);
-                SaveProfilesToDisk();
             }
 
             if (_edgeSwitch != null)
             {
-                _edgeSwitch.Configure(_edgeSwitch.Enabled, saved.DeskSide, "");
+                _edgeSwitch.ApplyProfileSide(saved.DeskSide);
             }
             return saved;
         }
@@ -308,7 +298,7 @@ namespace NexLink.Core
 
             if (_edgeSwitch != null && !string.IsNullOrEmpty(prof.DeskSide))
             {
-                _edgeSwitch.Configure(_edgeSwitch.Enabled, prof.DeskSide, "");
+                _edgeSwitch.ApplyProfileSide(prof.DeskSide);
             }
 
             bool restoredFromTransient = false;
@@ -342,6 +332,10 @@ namespace NexLink.Core
 
             if (!wantExtend)
             {
+                if (explicitUserStop)
+                {
+                    lock (_lock) { UpdateActiveModeInProfile("mirror"); }
+                }
                 int rescued = 0;
                 if (explicitUserStop || _displayMode == "extend")
                 {
@@ -360,13 +354,6 @@ namespace NexLink.Core
                     _streamer.MonitorIndex = 0;
                     _streamer.Paused = false;
                     _streamer.InvalidateLastFrame();
-
-                    TableDisplayProfile p;
-                    if (_profiles.TryGetValue(_activeDeviceKey, out p) && explicitUserStop)
-                    {
-                        p.DisplayMode = "mirror";
-                        SaveProfilesToDisk();
-                    }
                 }
                 summary = explicitUserStop
                     ? ("Da ngung man hinh phu" + (rescued > 0 ? (" va dua " + rescued + " cua so ve Laptop.") : "."))
@@ -384,6 +371,7 @@ namespace NexLink.Core
                 }
                 lock (_lock)
                 {
+                    UpdateActiveModeInProfile("extend");
                     _displayMode = "extend";
                     _extendState = "active";
                     _pinnedHwnd = IntPtr.Zero;
@@ -394,7 +382,6 @@ namespace NexLink.Core
                     _streamer.MonitorIndex = secIdx;
                     _streamer.Paused = false;
                     _streamer.InvalidateLastFrame();
-                    UpdateActiveModeInProfile("extend");
                 }
                 summary = "Da bat che do Mo rong man hinh (" + screens[secIdx].DeviceName + ").";
             }
@@ -421,6 +408,7 @@ namespace NexLink.Core
                 }
                 lock (_lock)
                 {
+                    UpdateActiveModeInProfile("extend");
                     _displayMode = "extend";
                     _extendState = "active";
                     _pausedByTransient = false;
@@ -430,7 +418,6 @@ namespace NexLink.Core
                     _streamer.PinWindowEnabled = (target != IntPtr.Zero);
                     _streamer.Paused = false;
                     _streamer.InvalidateLastFrame();
-                    UpdateActiveModeInProfile("extend");
                 }
                 summary = target != IntPtr.Zero
                     ? ("Da bat Man hinh phu (Ghim doc lap: " + targetTitle + ").")
@@ -461,6 +448,7 @@ namespace NexLink.Core
             string title = ReadWindowTitle(h);
             lock (_lock)
             {
+                UpdateActiveModeInProfile("extend");
                 _displayMode = "extend";
                 _extendState = "active";
                 _pinnedHwnd = h;
@@ -470,7 +458,6 @@ namespace NexLink.Core
                 _streamer.PinWindowEnabled = true;
                 _streamer.Paused = false;
                 _streamer.InvalidateLastFrame();
-                UpdateActiveModeInProfile("extend");
             }
             titleOrErr = title;
             return true;
@@ -525,14 +512,12 @@ namespace NexLink.Core
 
                 if (!cur.Primary)
                 {
-                    // Return to Laptop primary screen
                     MoveWindowToPrimary(fg, key);
                     summary = "Da goi cua so ve Laptop: " + title;
                     return true;
                 }
                 else
                 {
-                    // Save original coordinates and send to Secondary screen
                     lock (_lock)
                     {
                         _savedRects[key] = new SavedWindowRect
@@ -807,10 +792,11 @@ namespace NexLink.Core
         private void UpdateActiveModeInProfile(string mode)
         {
             TableDisplayProfile p;
-            if (_profiles.TryGetValue(_activeDeviceKey, out p))
+            if (_profiles.TryGetValue(_activeDeviceKey, out p) && p.DisplayMode != mode)
             {
-                p.DisplayMode = mode;
-                SaveProfilesToDisk();
+                var next = CloneProfile(p);
+                next.DisplayMode = mode;
+                SaveProfile(next);
             }
         }
 
@@ -854,19 +840,13 @@ namespace NexLink.Core
             catch { }
         }
 
-        private void SaveProfilesToDisk()
+        private void SaveProfile(TableDisplayProfile next)
         {
-            try
-            {
-                List<TableDisplayProfile> items = new List<TableDisplayProfile>();
-                foreach (KeyValuePair<string, TableDisplayProfile> kv in _profiles)
-                {
-                    items.Add(kv.Value);
-                }
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                File.WriteAllText(_profilesPath, js.Serialize(items), Encoding.UTF8);
-            }
-            catch { }
+            var items = new List<TableDisplayProfile>(_profiles.Values);
+            items.RemoveAll(p => string.Equals(p.DeviceKey, next.DeviceKey, StringComparison.OrdinalIgnoreCase));
+            items.Add(next);
+            JsonFile.Save(_profilesPath, items);
+            _profiles[next.DeviceKey] = next;
         }
 
         public void Dispose()

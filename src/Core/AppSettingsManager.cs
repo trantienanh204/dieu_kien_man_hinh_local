@@ -10,6 +10,21 @@ namespace NexLink.Core
 {
     public class AppSettingsData
     {
+        // JavaScriptSerializer leaves missing fields at the constructor defaults.
+        public AppSettingsData()
+        {
+            HttpPort = 9876;
+            FixedPin = "";
+            PinRequired = true;
+            ProximityDelaySec = 15;
+            Quality = 76;
+            MaxWidth = 1920;
+            TargetFps = 30;
+            EdgeSwitchSide = "right";
+            ReplayMaxMb = 96;
+            CustomFilesRoot = "";
+        }
+
         public bool StartWithWindows { get; set; }
         public bool SilentTrayStartup { get; set; }
         public int HttpPort { get; set; }
@@ -27,6 +42,7 @@ namespace NexLink.Core
         public bool FocusActiveWindow { get; set; }
         public bool KeepAwake { get; set; }
         public bool AutoPhotoClip { get; set; }
+        public bool PrivacyConfigured { get; set; }
         public bool EdgeSwitchEnabled { get; set; }
         public string EdgeSwitchSide { get; set; }
 
@@ -35,9 +51,6 @@ namespace NexLink.Core
         public string CustomFilesRoot { get; set; }
     }
 
-    /// <summary>
-    /// Persists NexLink Studio preferences to AppSettings.json and manages Windows Run startup.
-    /// </summary>
     public class AppSettingsManager
     {
         private const string StartupRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -56,29 +69,7 @@ namespace NexLink.Core
 
         public static AppSettingsData CreateDefaults()
         {
-            return new AppSettingsData
-            {
-                StartWithWindows = false,
-                SilentTrayStartup = false,
-                HttpPort = 9876,
-                AutoStartHttps = false,
-                KeepFixedPin = false,
-                FixedPin = "",
-                PinRequired = true,
-                ProximityLock = false,
-                ProximityDelaySec = 15,
-                Quality = 76,
-                MaxWidth = 1920,
-                TargetFps = 30,
-                FocusActiveWindow = false,
-                KeepAwake = false,
-                AutoPhotoClip = true,
-                EdgeSwitchEnabled = false,
-                EdgeSwitchSide = "right",
-                ReplayEnabled = true,
-                ReplayMaxMb = 96,
-                CustomFilesRoot = ""
-            };
+            return new AppSettingsData();
         }
 
         public AppSettingsData GetSnapshot()
@@ -119,6 +110,7 @@ namespace NexLink.Core
                     if (dict.ContainsKey("focusActiveWindow")) next.FocusActiveWindow = Protocol.GetBool(dict, "focusActiveWindow", next.FocusActiveWindow);
                     if (dict.ContainsKey("keepAwake")) next.KeepAwake = Protocol.GetBool(dict, "keepAwake", next.KeepAwake);
                     if (dict.ContainsKey("autoPhotoClip")) next.AutoPhotoClip = Protocol.GetBool(dict, "autoPhotoClip", next.AutoPhotoClip);
+                    if (dict.ContainsKey("privacyConfigured")) next.PrivacyConfigured = Protocol.GetBool(dict, "privacyConfigured", next.PrivacyConfigured);
                     if (dict.ContainsKey("edgeSwitchEnabled")) next.EdgeSwitchEnabled = Protocol.GetBool(dict, "edgeSwitchEnabled", next.EdgeSwitchEnabled);
                     if (dict.ContainsKey("edgeSwitchSide"))
                     {
@@ -130,17 +122,10 @@ namespace NexLink.Core
                     if (dict.ContainsKey("replayMaxMb")) next.ReplayMaxMb = ClampInt(Protocol.GetInt(dict, "replayMaxMb", next.ReplayMaxMb), 32, 512);
                     if (dict.ContainsKey("customFilesRoot"))
                     {
-                        string dir = (Protocol.GetString(dict, "customFilesRoot", "") ?? "").Trim();
-                        next.CustomFilesRoot = ValidateCustomDir(dir);
+                        next.CustomFilesRoot = Protocol.GetString(dict, "customFilesRoot", "").Trim();
                     }
                 }
-                _current = next;
-                SaveToDisk(_current);
-            }
-
-            if (applyWindowsStartup)
-            {
-                ApplyWindowsStartup(next.StartWithWindows);
+                Commit(next, applyWindowsStartup);
             }
             return NormalizeAndClone(next);
         }
@@ -150,12 +135,7 @@ namespace NexLink.Core
             AppSettingsData def = CreateDefaults();
             lock (_lock)
             {
-                _current = def;
-                SaveToDisk(_current);
-            }
-            if (applyWindowsStartup)
-            {
-                ApplyWindowsStartup(false);
+                Commit(def, applyWindowsStartup);
             }
             return NormalizeAndClone(def);
         }
@@ -165,8 +145,7 @@ namespace NexLink.Core
             if (data == null) return;
             lock (_lock)
             {
-                _current = NormalizeAndClone(data);
-                SaveToDisk(_current);
+                Commit(NormalizeAndClone(data), false);
             }
         }
 
@@ -174,9 +153,9 @@ namespace NexLink.Core
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupRunKey, true))
+                using (RegistryKey key = enabled ? Registry.CurrentUser.CreateSubKey(StartupRunKey) : Registry.CurrentUser.OpenSubKey(StartupRunKey, true))
                 {
-                    if (key == null) return false;
+                    if (key == null) return !enabled;
                     if (enabled)
                     {
                         string exePath = System.Reflection.Assembly.GetEntryAssembly() != null
@@ -198,21 +177,6 @@ namespace NexLink.Core
             catch
             {
                 return false;
-            }
-        }
-
-        private static string ValidateCustomDir(string rawPath)
-        {
-            if (string.IsNullOrEmpty(rawPath)) return "";
-            try
-            {
-                string full = Path.GetFullPath(rawPath);
-                Directory.CreateDirectory(full);
-                return full;
-            }
-            catch
-            {
-                return "";
             }
         }
 
@@ -255,11 +219,12 @@ namespace NexLink.Core
                 FocusActiveWindow = s.FocusActiveWindow,
                 KeepAwake = s.KeepAwake,
                 AutoPhotoClip = s.AutoPhotoClip,
+                PrivacyConfigured = s.PrivacyConfigured,
                 EdgeSwitchEnabled = s.EdgeSwitchEnabled,
                 EdgeSwitchSide = string.Equals(s.EdgeSwitchSide, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right",
                 ReplayEnabled = s.ReplayEnabled,
                 ReplayMaxMb = ClampInt(s.ReplayMaxMb > 0 ? s.ReplayMaxMb : 96, 32, 512),
-                CustomFilesRoot = ValidateCustomDir(s.CustomFilesRoot)
+                CustomFilesRoot = s.CustomFilesRoot ?? ""
             };
         }
 
@@ -279,14 +244,25 @@ namespace NexLink.Core
             }
         }
 
-        private void SaveToDisk(AppSettingsData s)
+        internal Func<bool, bool> StartupWriter = ApplyWindowsStartup;
+
+        private void Commit(AppSettingsData next, bool applyWindowsStartup)
         {
-            try
+            if (next.CustomFilesRoot.Length > 0)
+                next.CustomFilesRoot = FileTransferManager.PrepareRoot(next.CustomFilesRoot);
+            string backup = applyWindowsStartup ? _settingsPath + "." + Guid.NewGuid().ToString("N") + ".bak" : null;
+            JsonFile.Save(_settingsPath, next, backup);
+            if (applyWindowsStartup)
             {
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                File.WriteAllText(_settingsPath, js.Serialize(s), Encoding.UTF8);
+                if (!StartupWriter(next.StartWithWindows))
+                {
+                    if (File.Exists(backup)) File.Replace(backup, _settingsPath, null);
+                    else File.Delete(_settingsPath);
+                    throw new IOException("Không thể cập nhật tùy chọn khởi động cùng Windows.");
+                }
+                try { File.Delete(backup); } catch { }
             }
-            catch { }
+            _current = next;
         }
     }
 }

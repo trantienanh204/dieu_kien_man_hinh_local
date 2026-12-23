@@ -7,9 +7,6 @@ namespace NexLink.Core
 {
     public delegate void PowerTimerCallback(string action, int remainingSeconds);
 
-    /// <summary>
-    /// Bedtime power controls: turn off monitor only, sleep, shutdown, and cancellable countdown timer.
-    /// </summary>
     public class PowerTimerService : IDisposable
     {
         private const int HWND_BROADCAST = 0xFFFF;
@@ -25,7 +22,9 @@ namespace NexLink.Core
         private readonly object _lock = new object();
         private string _scheduledAction = "";
         private int _remainingSec = 0;
-        private volatile bool _running = true;
+        private bool _running = true;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private long _deadline;
         private readonly PowerTimerCallback _onTick;
         private readonly Thread _thread;
 
@@ -40,34 +39,37 @@ namespace NexLink.Core
         public string ScheduledAction { get { lock (_lock) { return _scheduledAction; } } }
         public int RemainingSeconds { get { lock (_lock) { return _remainingSec; } } }
 
-        public void Schedule(string action, int minutes)
+        public bool Schedule(string action, int minutes)
         {
             string act = NormalizeAction(action);
-            if (string.IsNullOrEmpty(act)) return;
-            if (minutes <= 0)
-            {
-                Cancel();
-                ExecutePowerAction(act);
-                return;
-            }
+            if (act.Length == 0 || minutes < 0 || minutes > 720) return false;
             lock (_lock)
             {
+                if (!_running) return false;
+                if (minutes == 0)
+                {
+                    Cancel();
+                    return ExecutePowerAction(act);
+                }
                 _scheduledAction = act;
-                _remainingSec = Math.Min(720, minutes) * 60;
+                _remainingSec = minutes * 60;
+                _deadline = _clock.ElapsedMilliseconds + _remainingSec * 1000L;
+                Monitor.PulseAll(_lock);
+                if (_onTick != null) _onTick(act, _remainingSec);
+                return true;
             }
-            if (_onTick != null) _onTick(act, _remainingSec);
         }
 
         public void Cancel()
         {
-            bool hadTimer;
             lock (_lock)
             {
-                hadTimer = _remainingSec > 0 || !string.IsNullOrEmpty(_scheduledAction);
+                if (_scheduledAction.Length == 0) return;
                 _scheduledAction = "";
                 _remainingSec = 0;
+                Monitor.PulseAll(_lock);
+                if (_onTick != null) _onTick("", 0);
             }
-            if (hadTimer && _onTick != null) _onTick("", 0);
         }
 
         public static string NormalizeAction(string raw)
@@ -77,65 +79,67 @@ namespace NexLink.Core
             return "";
         }
 
-        public static void ExecutePowerAction(string action)
+        public static bool ExecutePowerAction(string action)
         {
-            switch (NormalizeAction(action))
+            try
             {
-                case "monitor_off":
-                    try { SendMessage(new IntPtr(HWND_BROADCAST), WM_SYSCOMMAND, new IntPtr(SC_MONITORPOWER), new IntPtr(2)); } catch { }
-                    break;
-                case "lock":
-                    try { Process.Start("rundll32.exe", "user32.dll,LockWorkStation"); } catch { }
-                    break;
-                case "sleep":
-                    try { SetSuspendState(false, false, false); } catch { }
-                    break;
-                case "shutdown":
-                    try { Process.Start("shutdown.exe", "/s /t 5"); } catch { }
-                    break;
+                switch (NormalizeAction(action))
+                {
+                    case "monitor_off":
+                        SendMessage(new IntPtr(HWND_BROADCAST), WM_SYSCOMMAND, new IntPtr(SC_MONITORPOWER), new IntPtr(2));
+                        return true;
+                    case "lock":
+                        return Process.Start("rundll32.exe", "user32.dll,LockWorkStation") != null;
+                    case "sleep":
+                        return SetSuspendState(false, false, false);
+                    case "shutdown":
+                        return Process.Start("shutdown.exe", "/s /t 5") != null;
+                }
             }
+            catch (System.ComponentModel.Win32Exception) { }
+            return false;
         }
 
         private void TimerLoop()
         {
-            while (_running)
+            lock (_lock)
             {
-                Thread.Sleep(1000);
-                string toFire = "";
-                string curAct = "";
-                int curRem = 0;
-                bool notify = false;
-
-                lock (_lock)
+                while (_running)
                 {
-                    if (_remainingSec > 0 && !string.IsNullOrEmpty(_scheduledAction))
+                    if (_scheduledAction.Length == 0)
                     {
-                        _remainingSec--;
-                        curAct = _scheduledAction;
-                        curRem = _remainingSec;
-                        notify = true;
-                        if (_remainingSec <= 0)
-                        {
-                            toFire = _scheduledAction;
-                            _scheduledAction = "";
-                        }
+                        Monitor.Wait(_lock);
+                        continue;
                     }
-                }
-
-                if (notify && _onTick != null)
-                {
-                    _onTick(curAct, curRem);
-                }
-                if (!string.IsNullOrEmpty(toFire))
-                {
-                    ExecutePowerAction(toFire);
+                    long left = _deadline - _clock.ElapsedMilliseconds;
+                    int seconds = (int)(Math.Max(0L, left) + 999) / 1000;
+                    if (seconds == _remainingSec)
+                    {
+                        Monitor.Wait(_lock, (int)(left - (seconds - 1) * 1000L));
+                        continue;
+                    }
+                    string action = _scheduledAction;
+                    _remainingSec = seconds;
+                    if (seconds == 0)
+                    {
+                        _scheduledAction = "";
+                        ExecutePowerAction(action);
+                    }
+                    if (_onTick != null) _onTick(action, seconds);
                 }
             }
         }
 
         public void Dispose()
         {
-            _running = false;
+            lock (_lock)
+            {
+                _running = false;
+                _scheduledAction = "";
+                _remainingSec = 0;
+                Monitor.PulseAll(_lock);
+            }
+            if (_thread != Thread.CurrentThread) _thread.Join();
         }
     }
 }

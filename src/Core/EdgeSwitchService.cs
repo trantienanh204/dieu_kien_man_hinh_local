@@ -2,16 +2,13 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace NexLink.Core
 {
     public delegate void EdgeStateCallback(bool active, bool phoneControlled, double vx, double vy, string edge);
 
-    /// <summary>
-    /// Seamless Edge-Switch: moving the Laptop cursor to the configured screen edge hands mouse & keyboard
-    /// control over to the connected Android device (via scrcpy window focus or ADB virtual cursor).
-    /// </summary>
     public class EdgeSwitchService : IDisposable
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -40,8 +37,11 @@ namespace NexLink.Core
         private readonly EdgeStateCallback _onState;
 
         private volatile bool _enabled = false;
-        private string _edge = "right"; // "right" or "left"
-        private string _serial = "";
+        private volatile string _edge = "right"; // "right" or "left"
+        private volatile string _serial = "";
+        private readonly object _captureLock = new object();
+        private int _captureGeneration;
+        private Task _pendingInput = Task.FromResult(0);
         private volatile bool _inPhone = false;
         private volatile bool _running = false;
         private Thread _pollThread;
@@ -56,28 +56,36 @@ namespace NexLink.Core
             _streamer = streamer;
             _adb = adb;
             _onState = onState;
+            DefaultEdge = _edge;
         }
 
         public bool Enabled { get { return _enabled; } }
         public string Edge { get { return _edge; } }
+        internal string DefaultEdge { get; private set; }
         public bool InPhone { get { return _inPhone; } }
 
         public void Configure(bool enabled, string edge, string serial)
         {
-            _enabled = enabled;
-            _edge = string.Equals(edge, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
-            _serial = serial ?? "";
-            if (!enabled && _inPhone)
+            lock (_captureLock)
             {
-                ExitPhoneMode();
+                if (_inPhone && (!enabled || (serial != null && serial != _serial))) ExitPhoneMode();
+                if (serial != null) _serial = serial;
+                DefaultEdge = _edge = string.Equals(edge, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
+                _enabled = enabled;
+                if (enabled && !_running)
+                {
+                    _running = true;
+                    _pollThread = new Thread(PollLoop);
+                    _pollThread.IsBackground = true;
+                    _pollThread.Start();
+                }
             }
-            if (enabled && !_running)
-            {
-                _running = true;
-                _pollThread = new Thread(PollLoop);
-                _pollThread.IsBackground = true;
-                _pollThread.Start();
-            }
+            NotifyState();
+        }
+
+        internal void ApplyProfileSide(string edge)
+        {
+            _edge = edge == "left" ? "left" : "right";
             NotifyState();
         }
 
@@ -127,7 +135,7 @@ namespace NexLink.Core
                 else if (_scrcpyMode)
                 {
                     IntPtr scrcpyHwnd;
-                    if (!_adb.TryGetScrcpyWindow(out scrcpyHwnd) || GetForegroundWindow() != scrcpyHwnd)
+                    if (!_adb.TryGetScrcpyWindow(_serial, out scrcpyHwnd) || GetForegroundWindow() != scrcpyHwnd)
                     {
                         _inPhone = false;
                         _scrcpyMode = false;
@@ -151,11 +159,20 @@ namespace NexLink.Core
         {
             AdbStatusSnapshot st = _adb.GetStatus();
             if (st.Devices == null || st.Devices.Count == 0) return;
-            string targetSerial = !string.IsNullOrEmpty(_serial) ? _serial : st.Devices[0].Serial;
-            _serial = targetSerial;
+            lock (_captureLock)
+            {
+                if (!_enabled || _inPhone) return;
+                var target = st.Devices.Find(d => d.State == "device" && (string.IsNullOrEmpty(_serial) || d.Serial == _serial));
+                if (target == null) return;
+                _serial = target.Serial;
+                StartCapture(bounds, triggerPt);
+            }
+        }
 
+        private void StartCapture(Rectangle bounds, POINT triggerPt)
+        {
             IntPtr scrcpyHwnd;
-            if (_adb.TryGetScrcpyWindow(out scrcpyHwnd))
+            if (_adb.TryGetScrcpyWindow(_serial, out scrcpyHwnd))
             {
                 _inPhone = true;
                 _scrcpyMode = true;
@@ -171,17 +188,26 @@ namespace NexLink.Core
                 return;
             }
 
-            // Virtual cursor mode over Web Stage
             _inPhone = true;
             _scrcpyMode = false;
             _vx = (_edge == "right") ? 0.08 : 0.92;
             _vy = Math.Max(0.05, Math.Min(0.95, (double)(triggerPt.Y - bounds.Top) / Math.Max(1, bounds.Height)));
+            int generation = ++_captureGeneration;
             NotifyState();
 
             Thread uiThread = new Thread(delegate()
             {
-                _captureForm = new EdgeCaptureForm(this, bounds);
-                Application.Run(_captureForm);
+                using (var form = new EdgeCaptureForm(this, bounds))
+                {
+                    // Publish only after BeginInvoke can use the handle, unless exit won the race.
+                    IntPtr handle = form.Handle;
+                    lock (_captureLock)
+                    {
+                        if (generation != _captureGeneration) return;
+                        _captureForm = form;
+                    }
+                    Application.Run(form);
+                }
             });
             uiThread.SetApartmentState(ApartmentState.STA);
             uiThread.IsBackground = true;
@@ -190,22 +216,22 @@ namespace NexLink.Core
 
         internal void ExitPhoneMode()
         {
-            bool wasInPhone = _inPhone;
-            _inPhone = false;
-            _scrcpyMode = false;
-
-            if (_captureForm != null && !_captureForm.IsDisposed)
+            bool wasInPhone;
+            EdgeCaptureForm form;
+            lock (_captureLock)
             {
-                try
-                {
-                    _captureForm.BeginInvoke(new Action(delegate
-                    {
-                        _captureForm.Close();
-                        Application.ExitThread();
-                    }));
-                }
-                catch { }
+                wasInPhone = _inPhone;
+                _inPhone = false;
+                _scrcpyMode = false;
+                ++_captureGeneration;
+                form = _captureForm;
                 _captureForm = null;
+            }
+
+            if (form != null && !form.IsDisposed)
+            {
+                try { form.BeginInvoke(new Action(form.Close)); }
+                catch (InvalidOperationException) { }
             }
 
             if (wasInPhone)
@@ -234,28 +260,45 @@ namespace NexLink.Core
             NotifyState();
         }
 
+        private void QueueInput(Action<string> send)
+        {
+            // ADB waits for command completion. Keep input ordered without blocking the capture form.
+            lock (_captureLock)
+            {
+                if (!_inPhone || _scrcpyMode) return;
+                int generation = _captureGeneration;
+                string serial = _serial;
+                _pendingInput = _pendingInput.ContinueWith(previous =>
+                {
+                    if (generation == Volatile.Read(ref _captureGeneration)) send(serial);
+                }, TaskScheduler.Default);
+            }
+        }
+
         internal void OnVirtualClick(double startX, double startY, bool wasDrag)
         {
+            double x = _vx, y = _vy;
             if (wasDrag)
-                _adb.SendSwipe(_serial, startX, startY, _vx, _vy, 240);
+                QueueInput(serial => _adb.SendSwipe(serial, startX, startY, x, y, 240));
             else
-                _adb.SendTap(_serial, _vx, _vy);
+                QueueInput(serial => _adb.SendTap(serial, x, y));
         }
 
         internal void OnVirtualWheel(int delta)
         {
-            if (delta > 0) _adb.SendSwipe(_serial, _vx, 0.35, _vx, 0.72, 220);
-            else if (delta < 0) _adb.SendSwipe(_serial, _vx, 0.72, _vx, 0.35, 220);
+            double x = _vx;
+            if (delta > 0) QueueInput(serial => _adb.SendSwipe(serial, x, 0.35, x, 0.72, 220));
+            else if (delta < 0) QueueInput(serial => _adb.SendSwipe(serial, x, 0.72, x, 0.35, 220));
         }
 
         internal void OnVirtualText(string text)
         {
-            _adb.SendText(_serial, text);
+            QueueInput(serial => _adb.SendText(serial, text));
         }
 
         internal void OnVirtualKey(int keyCode)
         {
-            _adb.SendKeyEvent(_serial, keyCode);
+            QueueInput(serial => _adb.SendKeyEvent(serial, keyCode));
         }
 
         internal double CurrentVx { get { return _vx; } }

@@ -26,7 +26,16 @@ namespace NexLink.Net
         public bool IsReadOnly { get; set; }
         public bool IsAuthenticated { get; set; }
         public bool IsAdminLocal { get; set; }
-        public bool IsClosed { get; set; }
+        internal bool CanExitApp { get; set; }
+        private volatile bool _closed;
+        public bool IsClosed { get { return _closed; } set { _closed = value; } }
+        internal long AuthEpoch { get; set; }
+        internal string DeviceKey { get; set; }
+        internal readonly Queue<KeyValuePair<byte, byte[]>> Pending = new Queue<KeyValuePair<byte, byte[]>>();
+        internal bool Sending;
+        internal int PendingBytes;
+        internal int ScreenWriteMs;
+        internal long LastNetworkReportMs;
         public long BytesSent { get; set; }
         public long FramesSent { get; set; }
         public HashSet<ushort> HeldKeys { get; set; }
@@ -45,6 +54,13 @@ namespace NexLink.Net
         public byte[] Body { get; set; }
         public string RemoteIp { get; set; }
         public bool IsLocal { get; set; }
+        internal Socket Connection { get; set; }
+        public bool PeerClosed()
+        {
+            try { return Connection != null && Connection.Poll(0, SelectMode.SelectRead) && Connection.Available == 0; }
+            catch (SocketException) { return true; }
+            catch (ObjectDisposedException) { return true; }
+        }
     }
 
     public class HttpResponseData
@@ -93,9 +109,6 @@ namespace NexLink.Net
     public delegate void WsBinaryMessageHandler(WsClient client, byte[] data);
     public delegate void WsDisconnectedHandler(WsClient client);
 
-    /// <summary>
-    /// Zero-dependency TCP HTTP + RFC 6455 WebSocket server with optional TLS/SslStream listener.
-    /// </summary>
     public class HttpWebSocketServer
     {
         private const uint HANDLE_FLAG_INHERIT = 0x00000001;
@@ -111,7 +124,7 @@ namespace NexLink.Net
         private int _httpPort;
         private int _httpsPort;
         private TcpListener _httpListener;
-        private TcpListener _httpsListener;
+        private volatile TcpListener _httpsListener;
         private X509Certificate2 _tlsCert;
         private volatile bool _running;
         private int _activeConnections = 0;
@@ -123,6 +136,7 @@ namespace NexLink.Net
         public HttpRouteHandler OnHttpRequest { get; set; }
         public HttpStreamHandler OnHttpStream { get; set; }
         public WsConnectedHandler OnWsConnected { get; set; }
+        public Action<WsClient> OnWsRegistered { get; set; }
         public WsTextMessageHandler OnWsText { get; set; }
         public WsBinaryMessageHandler OnWsBinary { get; set; }
         public WsDisconnectedHandler OnWsDisconnected { get; set; }
@@ -174,7 +188,7 @@ namespace NexLink.Net
                     _tlsCert = cert;
                     _httpsListener = listener;
 
-                    Thread tlsThread = new Thread(delegate() { AcceptLoop(_httpsListener, true); });
+                    Thread tlsThread = new Thread(delegate() { AcceptLoop(listener, true); });
                     tlsThread.IsBackground = true;
                     tlsThread.Start();
                     return true;
@@ -239,7 +253,7 @@ namespace NexLink.Net
         {
             _running = false;
             try { if (_httpListener != null) _httpListener.Stop(); } catch { }
-            try { if (_httpsListener != null) _httpsListener.Stop(); } catch { }
+            StopHttps();
             lock (_clientsLock)
             {
                 for (int i = 0; i < _clients.Count; i++)
@@ -289,28 +303,98 @@ namespace NexLink.Net
                 WsClient c = targets[i];
                 if (!c.IsClosed && !c.IsAdminLocal)
                 {
-                    try { SendText(c, "{\"type\":\"kicked\",\"reason\":\"Ngắt toàn bộ thiết bị & Đổi PIN\"}"); } catch { }
-                    c.IsClosed = true;
-                    try { if (c.NetStream != null) c.NetStream.Close(); } catch { }
+                    c.IsAuthenticated = false;
+                    // Never wait behind a stalled media write while revoking a session.
+                    if (Monitor.TryEnter(c.WriteLock))
+                    {
+                        try { SendText(c, "{\"type\":\"kicked\",\"reason\":\"PIN đã thay đổi\"}"); }
+                        finally { Monitor.Exit(c.WriteLock); }
+                    }
+                    CloseClient(c);
                     count++;
                 }
             }
             return count;
         }
 
-        public void BroadcastText(string roleFilter, string jsonText)
+        private static void CloseClient(WsClient client)
+        {
+            client.IsClosed = true;
+            try { if (client.NetStream != null) client.NetStream.Close(); } catch { }
+        }
+
+        internal static void Enqueue(WsClient client, byte opcode, byte[] payload)
+        {
+            lock (client.Pending)
+            {
+                if (client.IsClosed || !client.IsAuthenticated) return;
+                // A full image supersedes earlier unsent screen updates, unlike a dependent tile.
+                if (opcode == 2 && payload.Length > 0 && payload[0] == Protocol.FRAME_LAPTOP_SCREEN)
+                {
+                    for (int n = client.Pending.Count; n > 0; n--)
+                    {
+                        var previous = client.Pending.Dequeue();
+                        byte[] data = previous.Value;
+                        if (previous.Key == 2 && data.Length > 0 &&
+                            (data[0] == Protocol.FRAME_LAPTOP_SCREEN || data[0] == Protocol.FRAME_LAPTOP_TILE))
+                            client.PendingBytes -= data.Length;
+                        else client.Pending.Enqueue(previous);
+                    }
+                }
+                if (client.Pending.Count >= 64 || client.PendingBytes + payload.Length > 16 * 1024 * 1024)
+                {
+                    client.IsClosed = true;
+                    ThreadPool.QueueUserWorkItem(delegate { CloseClient(client); });
+                    return;
+                }
+                client.Pending.Enqueue(new KeyValuePair<byte, byte[]>(opcode, payload));
+                client.PendingBytes += payload.Length;
+                if (client.Sending) return;
+                client.Sending = true;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                while (true)
+                {
+                    KeyValuePair<byte, byte[]> item;
+                    lock (client.Pending)
+                    {
+                        if (client.IsClosed || !client.IsAuthenticated || client.Pending.Count == 0)
+                        {
+                            client.Pending.Clear();
+                            client.PendingBytes = 0;
+                            client.Sending = false;
+                            return;
+                        }
+                        item = client.Pending.Dequeue();
+                        client.PendingBytes -= item.Value.Length;
+                    }
+                    int started = Environment.TickCount;
+                    if (SendWsFrame(client, item.Key, item.Value) && item.Key == 2 &&
+                        item.Value.Length > 0 && item.Value[0] != Protocol.FRAME_LAPTOP_AUDIO)
+                    {
+                        client.FramesSent++;
+                        client.BytesSent += item.Value.Length;
+                        if (item.Value[0] == Protocol.FRAME_LAPTOP_SCREEN || item.Value[0] == Protocol.FRAME_LAPTOP_TILE)
+                            Interlocked.Exchange(ref client.ScreenWriteMs, unchecked(Environment.TickCount - started));
+                    }
+                }
+            });
+        }
+
+        public void BroadcastText(string roleFilter, string jsonText, bool includeViewers = true)
         {
             byte[] payload = Encoding.UTF8.GetBytes(jsonText ?? "");
             List<WsClient> targets = GetClientsSnapshot();
             for (int i = 0; i < targets.Count; i++)
             {
                 WsClient c = targets[i];
-                if (c.IsClosed || !c.IsAuthenticated) continue;
+                if (c.IsClosed || !c.IsAuthenticated || (!includeViewers && c.IsReadOnly)) continue;
                 if (!string.IsNullOrEmpty(roleFilter) && !string.Equals(c.Role, roleFilter, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
-                SendWsFrame(c, 0x01, payload);
+                Enqueue(c, 0x01, payload);
             }
         }
 
@@ -323,7 +407,7 @@ namespace NexLink.Net
                 WsClient c = targets[i];
                 if (c.IsClosed || !c.IsAuthenticated || !c.IsAdminLocal) continue;
                 if (!string.Equals(c.Role, "desktop", StringComparison.OrdinalIgnoreCase)) continue;
-                SendWsFrame(c, 0x01, payload);
+                Enqueue(c, 0x01, payload);
             }
         }
 
@@ -340,11 +424,7 @@ namespace NexLink.Net
                     continue;
                 }
                 if (requireWantsStream && !c.WantsStream) continue;
-                if (SendWsFrame(c, 0x02, data))
-                {
-                    c.FramesSent++;
-                    c.BytesSent += data.Length;
-                }
+                Enqueue(c, 0x02, data);
             }
         }
 
@@ -357,7 +437,7 @@ namespace NexLink.Net
                 WsClient c = targets[i];
                 if (c.IsClosed || !c.IsAuthenticated || !c.WantsAudio) continue;
                 if (!string.Equals(c.Role, "mobile", StringComparison.OrdinalIgnoreCase)) continue;
-                SendWsFrame(c, 0x02, data);
+                Enqueue(c, 0x02, data);
             }
         }
 
@@ -375,7 +455,7 @@ namespace NexLink.Net
 
         private void AcceptLoop(TcpListener listener, bool useTls)
         {
-            while (_running)
+            while (_running && listener != null && (!useTls || listener == _httpsListener))
             {
                 try
                 {
@@ -405,7 +485,8 @@ namespace NexLink.Net
                 }
                 catch
                 {
-                    if (!_running) break;
+                    if (!_running || (useTls && listener != _httpsListener)) break;
+                    Thread.Sleep(25);
                 }
             }
         }
@@ -440,8 +521,7 @@ namespace NexLink.Net
                     tcp.Close();
                     return;
                 }
-
-                // Restore normal read timeout now that headers completed within deadline
+                req.Connection = tcp.Client;
                 try
                 {
                     tcp.ReceiveTimeout = 60000;
@@ -646,6 +726,7 @@ namespace NexLink.Net
 
             try
             {
+                if (OnWsRegistered != null) OnWsRegistered(client);
                 ReadWebSocketLoop(client, stream);
             }
             finally
@@ -849,7 +930,7 @@ namespace NexLink.Net
             }
             catch
             {
-                client.IsClosed = true;
+                CloseClient(client);
                 return false;
             }
         }

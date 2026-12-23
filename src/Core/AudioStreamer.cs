@@ -177,6 +177,8 @@ namespace NexLink.Core
                 int subData1 = Marshal.ReadInt32(pFmt, 24);
                 _isFloat = (subData1 == 3);
             }
+            if (_isFloat ? _bitsPerSample != 32 : (_bitsPerSample != 16 && _bitsPerSample != 24 && _bitsPerSample != 32))
+                throw new NotSupportedException("Unsupported audio sample format.");
         }
 
         public byte[] ReadAvailablePcm16(out bool hasSound)
@@ -206,7 +208,9 @@ namespace NexLink.Core
                         bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || pData == IntPtr.Zero;
                         if (numFrames > 0 && !silent)
                         {
-                            byte[] chunk = ConvertFramesToPcm16(pData, (int)numFrames, out hasSound);
+                            bool audible;
+                            byte[] chunk = ConvertFramesToPcm16(pData, (int)numFrames, out audible);
+                            hasSound |= audible;
                             if (chunk != null && chunk.Length > 0)
                             {
                                 ms.Write(chunk, 0, chunk.Length);
@@ -253,20 +257,22 @@ namespace NexLink.Core
                     }
                 }
             }
-            else if (_bitsPerSample == 16)
+            else
             {
-                int totalShorts = numFrames * _srcChannels;
-                short[] sbuf = new short[totalShorts];
-                Marshal.Copy(pData, sbuf, 0, totalShorts);
+                // WASAPI integer PCM is little-endian and left-aligned in its container.
+                int bytes = _bitsPerSample / 8;
+                int stride = Math.Max(_blockAlign, bytes * _srcChannels);
+                byte[] source = new byte[numFrames * stride];
+                Marshal.Copy(pData, source, 0, source.Length);
                 for (int i = 0; i < numFrames; i++)
                 {
-                    int baseIdx = i * _srcChannels;
                     for (int ch = 0; ch < _outChannels; ch++)
                     {
-                        short s = sbuf[baseIdx + ch];
-                        if (s > 8 || s < -8) nonZero = true;
-                        outBytes[outIdx++] = (byte)(s & 0xFF);
-                        outBytes[outIdx++] = (byte)((s >> 8) & 0xFF);
+                        int offset = i * stride + (ch + 1) * bytes - 2;
+                        short sample = (short)(source[offset] | source[offset + 1] << 8);
+                        if (sample > 8 || sample < -8) nonZero = true;
+                        outBytes[outIdx++] = source[offset];
+                        outBytes[outIdx++] = source[offset + 1];
                     }
                 }
             }

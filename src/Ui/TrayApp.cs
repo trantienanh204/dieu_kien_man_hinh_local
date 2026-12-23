@@ -12,7 +12,7 @@ namespace NexLink.Ui
     public class TrayApp : ApplicationContext
     {
         private readonly NexLinkHost _host;
-        private readonly NotifyIcon _trayIcon;
+        private NotifyIcon _trayIcon;
         private readonly string _dashboardUrl;
 
         public TrayApp(NexLinkHost host, string dashboardUrl)
@@ -21,36 +21,45 @@ namespace NexLink.Ui
             _dashboardUrl = dashboardUrl;
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("Open NexLink Studio", null, delegate { OpenDashboard(_dashboardUrl); });
-            menu.Items.Add("Copy Phone Pairing URL", null, delegate { CopyLanUrl(); });
-            menu.Items.Add("Pin Shortcut to Desktop", null, delegate
+            menu.Items.Add("Mở NexLink Studio", null, delegate { OpenDashboard(_dashboardUrl); });
+            menu.Items.Add("Sao chép liên kết kết nối", null, delegate { CopyLanUrl(); });
+            menu.Items.Add("Tạo lối tắt trên màn hình", null, delegate
             {
                 string scPath, err;
                 if (ShortcutHelper.CreateDesktopShortcut(out scPath, out err))
                 {
-                    _trayIcon.ShowBalloonTip(2000, "Desktop Shortcut Created", scPath, ToolTipIcon.Info);
+                    _trayIcon.ShowBalloonTip(2000, "Đã tạo lối tắt", scPath, ToolTipIcon.Info);
                 }
             });
-            menu.Items.Add("Open Received Files", null, delegate
+            menu.Items.Add("Mở thư mục tệp đã nhận", null, delegate
             {
                 try { Process.Start("explorer.exe", _host.Files.ReceivedDir); } catch { }
             });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit NexLink", null, delegate
-            {
-                _trayIcon.Visible = false;
-                _host.Stop();
-                Application.Exit();
-            });
+            menu.Items.Add("Thoát hẳn NexLink", null, delegate { ExitThread(); });
+            IntPtr handle = menu.Handle;
+            _host.ExitRequested = () => menu.BeginInvoke(new Action(ExitThread));
 
             _trayIcon = new NotifyIcon();
             try { _trayIcon.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             if (_trayIcon.Icon == null) _trayIcon.Icon = CreateBrandIcon();
-            _trayIcon.Text = "NexLink Studio - Phone <-> Laptop Hub";
+            _trayIcon.Text = "NexLink Studio";
             _trayIcon.ContextMenuStrip = menu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { OpenDashboard(_dashboardUrl); };
-            _trayIcon.ShowBalloonTip(2500, "NexLink Studio Ready", "PIN: " + _host.Pin + " | Dashboard opened.", ToolTipIcon.Info);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _trayIcon != null)
+            {
+                _host.ExitRequested = null;
+                _trayIcon.Visible = false;
+                _trayIcon.ContextMenuStrip.Dispose();
+                _trayIcon.Dispose();
+                _trayIcon = null;
+            }
+            base.Dispose(disposing);
         }
 
         private void CopyLanUrl()
@@ -59,7 +68,7 @@ namespace NexLink.Ui
             string ip = addrs.Count > 0 ? addrs[0].Ip : "127.0.0.1";
             string url = string.Format("http://{0}:{1}/mobile?pin={2}", ip, _host.HttpPort, _host.Pin);
             ClipboardBridge.SetText(url);
-            _trayIcon.ShowBalloonTip(2000, "Pairing URL Copied", url, ToolTipIcon.Info);
+            _trayIcon.ShowBalloonTip(2000, "NexLink Studio", "Đã sao chép liên kết kết nối.", ToolTipIcon.Info);
         }
 
         public static void OpenDashboard(string url)

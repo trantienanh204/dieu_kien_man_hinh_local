@@ -6,9 +6,6 @@ using System.Windows.Forms;
 
 namespace NexLink.Core
 {
-    /// <summary>
-    /// Win32 SendInput wrapper for remote mouse, trackpad, keyboard, and media/system macros.
-    /// </summary>
     public static class InputInjector
     {
         private const int INPUT_MOUSE = 0;
@@ -291,9 +288,9 @@ namespace NexLink.Core
             }
         }
 
-        public static void TypeUnicodeText(string text)
+        public static bool TypeUnicodeText(string text)
         {
-            if (string.IsNullOrEmpty(text)) return;
+            if (string.IsNullOrEmpty(text)) return false;
             List<INPUT> inputs = new List<INPUT>(text.Length * 2);
             for (int i = 0; i < text.Length; i++)
             {
@@ -317,10 +314,7 @@ namespace NexLink.Core
                 up.U.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
                 inputs.Add(up);
             }
-            if (inputs.Count > 0)
-            {
-                SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
-            }
+            return inputs.Count > 0 && SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT))) == inputs.Count;
         }
 
         public static bool SendKeyCombo(string combo)
@@ -348,8 +342,7 @@ namespace NexLink.Core
             {
                 inputs.Add(CreateVkInput(vks[i], true));
             }
-            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
-            return true;
+            return SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT))) == inputs.Count;
         }
 
         public static void SetKeyHold(string keyName, bool down)

@@ -11,15 +11,12 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using NexLink.Net;
 
+[assembly: AssemblyVersion("2026.12.22.3")]
+
 namespace NexLink.Core
 {
-    /// <summary>
-    /// Central orchestrator combining HTTP/WebSocket server, ScreenStreamer, InputInjector,
-    /// ClipboardBridge, FileTransferManager, and AdbBridge.
-    /// </summary>
     public class NexLinkHost
     {
-        private const uint ES_CONTINUOUS = 0x80000000;
         private const uint ES_DISPLAY_REQUIRED = 0x00000002;
         private const uint ES_SYSTEM_REQUIRED = 0x00000001;
 
@@ -61,6 +58,8 @@ namespace NexLink.Core
         private long _authEpoch = 0;
         private long _panicEpoch = 0;
         private volatile bool _running = false;
+        private int _exitPending;
+        public Action ExitRequested { get; set; }
         private string _lastClipboard = "";
         private double _actualFps = 0;
         private long _bytesPerSec = 0;
@@ -81,8 +80,10 @@ namespace NexLink.Core
         private bool _proximityTriggered = false;
         private volatile bool _motionAlertEnabled = false;
         private DateTime _lastMotionAlertUtc = DateTime.MinValue;
-        private volatile bool _autoPhotoClip = true;
+        private volatile bool _autoPhotoClip;
         private string _lastAutoPhotoPath = "";
+        private string _lastAutoPhotoSerial = "";
+        private int _lastUsbHttpsPort = -1;
         private string _lastUsbReversedSerial = "";
         private string _teleprompterText = "";
         private int _teleprompterSpeed = 40;
@@ -102,12 +103,7 @@ namespace NexLink.Core
             _streamer.MaxWidth = cfg.MaxWidth;
             _streamer.TargetFps = cfg.TargetFps;
             _streamer.FocusActiveWindow = cfg.FocusActiveWindow;
-
-            _files = new FileTransferManager(_dataDir);
-            if (!string.IsNullOrEmpty(cfg.CustomFilesRoot))
-            {
-                _files.SetBaseRoot(cfg.CustomFilesRoot);
-            }
+            _files = new FileTransferManager(_dataDir, cfg.CustomFilesRoot);
             _replay = new ReplayBufferService(Math.Max(32, cfg.ReplayMaxMb) * 1024L * 1024L, 30);
             _replay.SetEnabled(cfg.ReplayEnabled);
             _adb = new AdbBridge(AppDomain.CurrentDomain.BaseDirectory);
@@ -162,7 +158,7 @@ namespace NexLink.Core
             _proximityLock = cfg.ProximityLock;
             _proximityDelaySec = cfg.ProximityDelaySec;
             _autoPhotoClip = cfg.AutoPhotoClip;
-            if (cfg.KeepAwake) SetKeepAwake(true);
+            _keepAwake = cfg.KeepAwake;
             if (cfg.EdgeSwitchEnabled) _edgeSwitch.Configure(true, cfg.EdgeSwitchSide, "");
             else _edgeSwitch.Configure(false, cfg.EdgeSwitchSide, "");
             _viewerPin = GenerateViewerPin(_pin);
@@ -171,6 +167,10 @@ namespace NexLink.Core
             _server.OnHttpRequest = HandleHttp;
             _server.OnHttpStream = HandleHttpStream;
             _server.OnWsConnected = HandleWsConnected;
+            _server.OnWsRegistered = delegate(WsClient client)
+            {
+                if (IsCurrent(client)) BroadcastStatus();
+            };
             _server.OnWsText = HandleWsText;
             _server.OnWsBinary = HandleWsBinary;
             _server.OnWsDisconnected = HandleWsDisconnected;
@@ -221,7 +221,9 @@ namespace NexLink.Core
         public void Stop()
         {
             _running = false;
-            try { SetThreadExecutionState(ES_CONTINUOUS); } catch { }
+            _server.BroadcastText(null, "{\"type\":\"app_exiting\"}");
+            try { _adb.StopWebMirror(); } catch { }
+            try { _adb.StopScrcpy(); } catch { }
             try { _extended.Dispose(); } catch { }
             try { _tunnel.Dispose(); } catch { }
             try { _powerTimer.Dispose(); } catch { }
@@ -250,13 +252,73 @@ namespace NexLink.Core
 
         public string RotatePin()
         {
+            int kicked;
+            return RotatePins(false, out kicked);
+        }
+
+        private void ReplacePinLocked(string next)
+        {
+            string viewer;
+            do { viewer = GenerateViewerPin(next); } while (viewer == _viewerPin || viewer == _pin);
+            _pin = next;
+            _viewerPin = viewer;
+            _sessions.Clear();
+            Interlocked.Increment(ref _authEpoch);
+        }
+
+        private string RotatePins(bool panic, out int kicked)
+        {
+            string next;
+            bool saved = true;
             lock (_stateLock)
             {
-                _pin = GenerateCryptoPin(null);
-                _sessions.Clear();
-                Interlocked.Increment(ref _authEpoch);
-                return _pin;
+                do { next = GenerateCryptoPin(_pin); } while (next == _viewerPin);
+                var settings = _settings.GetSnapshot();
+                var updates = new Dictionary<string, object>();
+                if (settings.KeepFixedPin) updates["fixedPin"] = next;
+                if (panic && !settings.PinRequired) updates["pinRequired"] = true;
+                try
+                {
+                    if (updates.Count != 0) _settings.UpdateFromDict(updates, next, false);
+                }
+                catch (IOException) { if (!panic) throw; saved = false; }
+                catch (UnauthorizedAccessException) { if (!panic) throw; saved = false; }
+                if (panic)
+                {
+                    _pinRequired = true;
+                    Interlocked.Increment(ref _panicEpoch);
+                }
+                ReplacePinLocked(next);
             }
+            kicked = _server.DisconnectAllMobiles();
+            return saved ? next : null;
+        }
+
+        private void SetPinPolicy(bool required, string fixedPin = null)
+        {
+            bool revoke;
+            lock (_stateLock)
+            {
+                revoke = required && !_pinRequired;
+                _pinRequired = required;
+                if (!string.IsNullOrEmpty(fixedPin) && _pin != fixedPin)
+                {
+                    ReplacePinLocked(fixedPin);
+                    revoke = true;
+                }
+                else if (revoke) ReplacePinLocked(_pin);
+            }
+            if (revoke) _server.DisconnectAllMobiles();
+        }
+
+        private bool IsCurrent(WsClient client)
+        {
+            if (client.IsClosed || !client.IsAuthenticated) return false;
+            if (client.IsAdminLocal || client.AuthEpoch == Interlocked.Read(ref _authEpoch)) return true;
+            client.IsAuthenticated = false;
+            client.IsClosed = true;
+            try { if (client.NetStream != null) client.NetStream.Close(); } catch { }
+            return false;
         }
 
         private static string GenerateCryptoPin(string avoidPin)
@@ -290,24 +352,19 @@ namespace NexLink.Core
             return GenerateCryptoPin(mainPin);
         }
 
-        private static string GetClientAuditIp(HttpRequestData req)
+        private string GetClientAuditIp(HttpRequestData req)
         {
             if (req == null) return "unknown";
-            if (req.Headers != null)
-            {
-                string cfIp;
-                if (req.Headers.TryGetValue("cf-connecting-ip", out cfIp) && !string.IsNullOrEmpty(cfIp))
-                {
-                    return cfIp.Trim();
-                }
-                string xff;
-                if (req.Headers.TryGetValue("x-forwarded-for", out xff) && !string.IsNullOrEmpty(xff))
-                {
-                    int comma = xff.IndexOf(',');
-                    return (comma > 0 ? xff.Substring(0, comma) : xff).Trim();
-                }
-            }
-            return (req.RemoteIp ?? "unknown").Replace("::ffff:", "");
+            string peer = (req.RemoteIp ?? "unknown").Replace("::ffff:", "");
+            if (!req.IsLocal) return peer;
+            string host, forwarded;
+            Uri tunnel;
+            System.Net.IPAddress address;
+            if (_tunnel.Running && Uri.TryCreate(_tunnel.PublicUrl, UriKind.Absolute, out tunnel) &&
+                req.Headers.TryGetValue("host", out host) && string.Equals(host, tunnel.Host, StringComparison.OrdinalIgnoreCase) &&
+                req.Headers.TryGetValue("cf-connecting-ip", out forwarded) && System.Net.IPAddress.TryParse(forwarded, out address))
+                return "tunnel_" + address;
+            return IsTrueLocal(req) ? "local_" + peer : "proxy_" + peer;
         }
 
         private bool IsRateLimited(string clientIp, out int retryAfterSec)
@@ -630,7 +687,6 @@ namespace NexLink.Core
 
             string path = req.Path ?? "/";
 
-            // Static UI routes
             if (path == "/" || path == "/index.html")
             {
                 string ua = "";
@@ -651,7 +707,6 @@ namespace NexLink.Core
                 return ServeWebFile(path.TrimStart('/'));
             }
 
-            // Auth check endpoint for mobile PIN screen
             if (path == "/api/auth" && req.Method == "POST")
             {
                 if (!HttpWebSocketServer.IsSameOriginRequest(req))
@@ -680,10 +735,12 @@ namespace NexLink.Core
                 string newToken = "";
                 lock (_stateLock)
                 {
-                    if (string.Equals(mode, "view", StringComparison.OrdinalIgnoreCase) && string.Equals(attempt, _viewerPin, StringComparison.Ordinal))
+                    bool requestView = string.Equals(mode, "view", StringComparison.OrdinalIgnoreCase);
+                    if (string.IsNullOrEmpty(attempt) && (_pinRequired || _tunnel.Running || requestView))
+                        return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", false }, { "pinRequired", true } });
+                    if (requestView)
                     {
-                        ok = true;
-                        readOnly = true;
+                        ok = readOnly = string.Equals(attempt, _viewerPin, StringComparison.Ordinal);
                     }
                     else if ((!_pinRequired && IsTrueLocal(req)) || (!_pinRequired && !_tunnel.Running) || string.Equals(attempt, _pin, StringComparison.Ordinal))
                     {
@@ -691,9 +748,14 @@ namespace NexLink.Core
                     }
                     if (ok)
                     {
-                        newToken = GenerateCryptoToken();
-                        if (_sessions.Count > 64) _sessions.Clear();
-                        _sessions[newToken] = readOnly;
+                        bool previousRole;
+                        newToken = ExtractSessionCookie(req);
+                        if (!_sessions.TryGetValue(newToken, out previousRole) || previousRole != readOnly)
+                        {
+                            newToken = GenerateCryptoToken();
+                            if (_sessions.Count >= 64) _sessions.Clear();
+                            _sessions[newToken] = readOnly;
+                        }
                     }
                 }
                 if (ok)
@@ -717,7 +779,6 @@ namespace NexLink.Core
                 return authResp;
             }
 
-            // All other /api/* routes require Same-Origin + Auth
             if (path.StartsWith("/api/"))
             {
                 if (!HttpWebSocketServer.IsSameOriginRequest(req))
@@ -747,7 +808,10 @@ namespace NexLink.Core
                 {
                     return HttpResponseData.Json(403, new Dictionary<string, object> { { "error", "Read-only viewer cannot modify state" } });
                 }
-                return HandleApiRoute(req, path, IsTrueLocal(req));
+                try { return HandleApiRoute(req, path, IsTrueLocal(req)); }
+                catch (IOException) { return ApiError(500, "Không thể ghi dữ liệu. Kiểm tra thư mục và quyền ghi."); }
+                catch (UnauthorizedAccessException) { return ApiError(500, "Không có quyền ghi dữ liệu."); }
+                catch (ArgumentException) { return ApiError(400, "Dữ liệu yêu cầu không hợp lệ."); }
             }
 
             return HttpResponseData.Text(404, "Not Found", "text/plain");
@@ -757,12 +821,20 @@ namespace NexLink.Core
         {
             if (path == "/api/info" && req.Method == "GET")
             {
-                return HttpResponseData.Json(200, BuildStatusSnapshot(isLocal));
+                return HttpResponseData.Json(200, !isLocal && IsViewerRequest(req) ? ViewerStatus() : BuildStatusSnapshot(isLocal));
             }
 
             if (path == "/api/settings" && req.Method == "POST")
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
+                if (isLocal)
+                {
+                    var updates = new Dictionary<string, object>();
+                    foreach (string field in new[] { "quality", "maxWidth", "targetFps", "focusWindow", "pinRequired" })
+                        if (body.ContainsKey(field)) updates[field] = body[field];
+                    if (_tunnel.Running && updates.ContainsKey("pinRequired")) updates["pinRequired"] = true;
+                    if (updates.Count > 0) _settings.UpdateFromDict(updates, _pin, false);
+                }
                 if (body.ContainsKey("monitorIndex")) _streamer.MonitorIndex = Protocol.GetInt(body, "monitorIndex", _streamer.MonitorIndex);
                 if (body.ContainsKey("quality")) _streamer.Quality = Protocol.GetInt(body, "quality", _streamer.Quality);
                 if (body.ContainsKey("maxWidth")) _streamer.MaxWidth = Protocol.GetInt(body, "maxWidth", _streamer.MaxWidth);
@@ -774,11 +846,7 @@ namespace NexLink.Core
                 {
                     bool nextReq = Protocol.GetBool(body, "pinRequired", _pinRequired);
                     if (_tunnel.Running) nextReq = true; // Enforce PIN while public tunnel is open
-                    lock (_stateLock) { _pinRequired = nextReq; }
-                }
-                if (isLocal)
-                {
-                    _settings.UpdateFromDict(body, _pin, false);
+                    SetPinPolicy(nextReq);
                 }
                 BroadcastStatus();
                 return HttpResponseData.Json(200, BuildStatusSnapshot(isLocal));
@@ -787,11 +855,7 @@ namespace NexLink.Core
             if (path == "/api/pin/rotate" && req.Method == "POST" && isLocal)
             {
                 string nextPin = RotatePin();
-                string nextViewerPin = RotateViewerPin();
-                if (_settings.GetSnapshot().KeepFixedPin)
-                {
-                    _settings.UpdateFromDict(new Dictionary<string, object> { { "fixedPin", nextPin } }, nextPin, false);
-                }
+                string nextViewerPin = _viewerPin;
                 _audit.Add("info", "Đổi mã PIN", "PIN mới đã được tạo");
                 BroadcastAudit();
                 Dictionary<string, object> res = new Dictionary<string, object>();
@@ -835,6 +899,15 @@ namespace NexLink.Core
                 res["receivedDir"] = _files.ReceivedDir;
                 res["sharedDir"] = _files.SharedDir;
                 return HttpResponseData.Json(200, res);
+            }
+
+            if (path == "/api/files/unshare" && req.Method == "POST" && isLocal)
+            {
+                var body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
+                string saved = _files.StopSharing(Protocol.GetString(body, "name", ""));
+                if (saved == null) return ApiError(404, "Tệp không còn được chia sẻ.");
+                BroadcastEvent("files_updated", new Dictionary<string, object>());
+                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "name", saved } });
             }
 
             if (path == "/api/files/upload" && req.Method == "POST")
@@ -982,6 +1055,7 @@ namespace NexLink.Core
 
             if (path == "/api/snapshot" && req.Method == "POST")
             {
+                if (!IsValidSnapshot(req.Body)) return ApiError(400, "Ảnh chụp bị trống hoặc không hợp lệ.");
                 string name = "phone_snapshot_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".jpg";
                 string saved = _files.SaveFile("received", name, req.Body);
                 _lastPhoneSnapshotName = saved;
@@ -1007,21 +1081,22 @@ namespace NexLink.Core
 
             if (path == "/api/adb/scrcpy-stop" && req.Method == "POST" && isLocal)
             {
-                _adb.StopScrcpy();
-                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "status", _adb.GetStatus() } });
+                bool ok = _adb.StopScrcpy();
+                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", ok }, { "status", _adb.GetStatus() } });
             }
 
             if (path == "/api/adb/tcpip" && req.Method == "POST" && isLocal)
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 string serial = Protocol.GetString(body, "serial", "");
-                string msg = _adb.EnableWirelessAdb(serial);
-                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "message", msg }, { "status", _adb.GetStatus() } });
+                bool ok;
+                string msg = _adb.EnableWirelessAdb(serial, out ok);
+                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", ok }, { "message", msg }, { "status", _adb.GetStatus() } });
             }
 
             if (path == "/api/adb/open-driver-tools" && req.Method == "POST" && isLocal)
             {
-                AdbBridge.OpenUsbDriverTools();
+                if (!AdbBridge.OpenUsbDriverTools()) return ApiError(500, "Không mở được công cụ driver USB.");
                 return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true } });
             }
 
@@ -1054,7 +1129,10 @@ namespace NexLink.Core
             if (path == "/api/adb/photo-sync" && req.Method == "POST" && isLocal)
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
-                _autoPhotoClip = Protocol.GetBool(body, "enabled", _autoPhotoClip);
+                bool enabled = Protocol.GetBool(body, "enabled", _autoPhotoClip);
+                _settings.UpdateFromDict(new Dictionary<string, object> { { "autoPhotoClip", enabled } }, _pin, false);
+                if (enabled != _autoPhotoClip) _lastAutoPhotoPath = "";
+                _autoPhotoClip = enabled;
                 BroadcastStatus();
                 return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "autoPhotoClip", _autoPhotoClip } });
             }
@@ -1085,7 +1163,7 @@ namespace NexLink.Core
 
             if (path == "/api/display/settings" && req.Method == "POST" && isLocal)
             {
-                try { Process.Start("explorer.exe", "ms-settings:display"); } catch { }
+                try { Process.Start("explorer.exe", "ms-settings:display"); } catch { return ApiError(500, "Không mở được cài đặt màn hình."); }
                 return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true } });
             }
 
@@ -1109,7 +1187,11 @@ namespace NexLink.Core
             if (path == "/api/replay/config" && req.Method == "POST" && isLocal)
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
-                if (body.ContainsKey("enabled")) _replay.SetEnabled(Protocol.GetBool(body, "enabled", true));
+                if (body.ContainsKey("enabled"))
+                {
+                    var saved = _settings.UpdateFromDict(new Dictionary<string, object> { { "replayEnabled", body["enabled"] } }, _pin, false);
+                    _replay.SetEnabled(saved.ReplayEnabled);
+                }
                 if (body.ContainsKey("privacyPaused")) _replay.SetPrivacyMode(Protocol.GetBool(body, "privacyPaused", false));
                 BroadcastStatus();
                 return HttpResponseData.Json(200, new Dictionary<string, object>
@@ -1161,26 +1243,25 @@ namespace NexLink.Core
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 bool active = Protocol.GetBool(body, "active", false);
                 string serial = Protocol.GetString(body, "serial", "");
+                bool ok = true;
                 if (active)
                 {
-                    _adb.StartWebMirror(serial, delegate(byte[] pkt)
-                    {
-                        _server.BroadcastBinary("desktop", false, pkt);
-                    });
+                    ok = _adb.StartWebMirror(serial, delegate(byte[] pkt) { PublishCameraFrame("adb", pkt); }, delegate { ClearCamera("adb"); });
                 }
                 else
                 {
                     _adb.StopWebMirror();
                 }
-                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "status", _adb.GetStatus() } });
+                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", ok }, { "status", _adb.GetStatus() } });
             }
 
             if (path == "/api/adb/disconnect" && req.Method == "POST" && isLocal)
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 string serial = Protocol.GetString(body, "serial", "");
-                string msg = _adb.DisconnectDevice(serial);
-                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true }, { "message", msg }, { "status", _adb.GetStatus() } });
+                bool ok;
+                string msg = _adb.DisconnectDevice(serial, out ok);
+                return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", ok }, { "message", msg }, { "status", _adb.GetStatus() } });
             }
 
             if (path == "/api/clients/disconnect" && req.Method == "POST" && isLocal)
@@ -1204,7 +1285,12 @@ namespace NexLink.Core
                 string bucket = "received";
                 req.Query.TryGetValue("bucket", out bucket);
                 string dir = string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase) ? _files.SharedDir : _files.ReceivedDir;
-                try { Process.Start("explorer.exe", dir); } catch { }
+                if (bucket == "unshared")
+                {
+                    dir = _files.UnsharedDir;
+                    Directory.CreateDirectory(dir);
+                }
+                try { Process.Start("explorer.exe", dir); } catch { return ApiError(500, "Không mở được thư mục."); }
                 return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", true } });
             }
 
@@ -1349,7 +1435,7 @@ namespace NexLink.Core
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 string spoken = Protocol.GetString(body, "text", "");
-                Dictionary<string, object> res = RunVoiceIntent(spoken);
+                Dictionary<string, object> res = RunVoiceIntent(spoken, IsConfirmed(body), null);
                 return HttpResponseData.Json(200, res);
             }
 
@@ -1358,13 +1444,12 @@ namespace NexLink.Core
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 bool enabled = Protocol.GetBool(body, "enabled", _edgeSwitch.Enabled);
                 string edge = Protocol.GetString(body, "edge", _edgeSwitch.Edge);
-                string serial = Protocol.GetString(body, "serial", "");
-                _edgeSwitch.Configure(enabled, edge, serial);
-                _settings.UpdateFromDict(new Dictionary<string, object>
+                string serial = Protocol.GetString(body, "serial", null);
+                AppSettingsData saved = _settings.UpdateFromDict(new Dictionary<string, object>
                 {
-                    { "edgeSwitchEnabled", _edgeSwitch.Enabled },
-                    { "edgeSwitchSide", _edgeSwitch.Edge }
+                    { "edgeSwitchEnabled", enabled }, { "edgeSwitchSide", edge }
                 }, _pin, false);
+                _edgeSwitch.Configure(saved.EdgeSwitchEnabled, saved.EdgeSwitchSide, serial);
                 BroadcastStatus();
                 return HttpResponseData.Json(200, new Dictionary<string, object>
                 {
@@ -1377,27 +1462,24 @@ namespace NexLink.Core
             if (path == "/api/power/config" && req.Method == "POST")
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
-                if (body.ContainsKey("keepAwake"))
-                {
-                    SetKeepAwake(Protocol.GetBool(body, "keepAwake", _keepAwake));
-                }
-                if (isLocal && body.ContainsKey("proximityLock"))
-                {
-                    _proximityLock = Protocol.GetBool(body, "proximityLock", _proximityLock);
-                    _proximityTriggered = false;
-                }
-                if (isLocal && body.ContainsKey("delaySec"))
-                {
-                    _proximityDelaySec = Math.Max(5, Math.Min(120, Protocol.GetInt(body, "delaySec", _proximityDelaySec)));
-                }
+                bool awake = Protocol.GetBool(body, "keepAwake", _keepAwake);
+                bool proximity = Protocol.GetBool(body, "proximityLock", _proximityLock);
+                int delay = Math.Max(5, Math.Min(120, Protocol.GetInt(body, "delaySec", _proximityDelaySec)));
                 if (isLocal)
                 {
-                    Dictionary<string, object> pUpd = new Dictionary<string, object>();
-                    if (body.ContainsKey("keepAwake")) pUpd["keepAwake"] = _keepAwake;
-                    if (body.ContainsKey("proximityLock")) pUpd["proximityLock"] = _proximityLock;
-                    if (body.ContainsKey("delaySec")) pUpd["proximityDelaySec"] = _proximityDelaySec;
-                    if (pUpd.Count > 0) _settings.UpdateFromDict(pUpd, _pin, false);
+                    var updates = new Dictionary<string, object>();
+                    if (body.ContainsKey("keepAwake")) updates["keepAwake"] = awake;
+                    if (body.ContainsKey("proximityLock")) updates["proximityLock"] = proximity;
+                    if (body.ContainsKey("delaySec")) updates["proximityDelaySec"] = delay;
+                    if (updates.Count > 0) _settings.UpdateFromDict(updates, _pin, false);
+                    if (body.ContainsKey("proximityLock"))
+                    {
+                        _proximityLock = proximity;
+                        _proximityTriggered = false;
+                    }
+                    if (body.ContainsKey("delaySec")) _proximityDelaySec = delay;
                 }
+                if (body.ContainsKey("keepAwake")) _keepAwake = awake;
                 BroadcastStatus();
                 return HttpResponseData.Json(200, BuildStatusSnapshot(isLocal));
             }
@@ -1405,20 +1487,7 @@ namespace NexLink.Core
             if (path == "/api/power/timer" && req.Method == "POST")
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
-                bool cancel = Protocol.GetBool(body, "cancel", false);
-                if (cancel)
-                {
-                    _powerTimer.Cancel();
-                    _audit.Add("info", "Hủy hẹn giờ nguồn", "Đã hủy hẹn giờ");
-                }
-                else
-                {
-                    string action = Protocol.GetString(body, "action", "sleep");
-                    int minutes = Protocol.GetInt(body, "minutes", 0);
-                    _powerTimer.Schedule(action, minutes);
-                    _audit.Add("info", "Hẹn giờ nguồn PC", action + " (" + minutes + " phút)");
-                }
-                BroadcastAudit();
+                if (!ApplyPowerRequest(body)) return ApiError(400, "Lệnh nguồn hoặc số phút không hợp lệ, hoặc chưa xác nhận.");
                 return HttpResponseData.Json(200, new Dictionary<string, object>
                 {
                     { "ok", true },
@@ -1438,7 +1507,7 @@ namespace NexLink.Core
 
             if (path == "/api/tunnel/start" && req.Method == "POST" && isLocal)
             {
-                lock (_stateLock) { _pinRequired = true; }
+                SetPinPolicy(true);
                 bool ok = _tunnel.StartTunnel(_server.HttpPort, delegate(bool running, string pubUrl, string msg)
                 {
                     if (!string.IsNullOrEmpty(pubUrl))
@@ -1459,7 +1528,7 @@ namespace NexLink.Core
 
             if (path == "/api/tunnel/stop" && req.Method == "POST" && isLocal)
             {
-                _tunnel.StopTunnel();
+                if (!_tunnel.StopTunnel()) return ApiError(500, "Không thể dừng Cloudflare Tunnel.");
                 _audit.Add("info", "Tắt Tunnel Từ Xa", "Đã đóng kết nối Internet");
                 BroadcastAudit();
                 BroadcastEvent("tunnel_status", BuildTunnelSnapshot());
@@ -1649,14 +1718,14 @@ namespace NexLink.Core
 
             if (path == "/api/security/panic" && req.Method == "POST" && isLocal)
             {
-                Interlocked.Increment(ref _panicEpoch);
-                Interlocked.Increment(ref _authEpoch);
-                int kicked = _server.DisconnectAllMobiles();
-                string nextPin = RotatePin();
-                string nextViewerPin = RotateViewerPin();
+                int kicked;
+                string nextPin = RotatePins(true, out kicked);
+                string nextViewerPin = _viewerPin;
                 _audit.Add("alert", "Khóa khẩn cấp (Panic)", "Đã ngắt " + kicked + " thiết bị & đổi PIN mới");
                 BroadcastAudit();
                 BroadcastStatus();
+                if (nextPin == null)
+                    return ApiError(500, "Đã ngắt phiên nhưng không lưu được PIN mới. Đổi lại PIN trước khi khởi động lại.");
                 return HttpResponseData.Json(200, new Dictionary<string, object>
                 {
                     { "ok", true },
@@ -1669,15 +1738,9 @@ namespace NexLink.Core
             return HttpResponseData.Json(404, new Dictionary<string, object> { { "error", "Unknown API route" } });
         }
 
-        private string RotateViewerPin()
+        private static HttpResponseData ApiError(int status, string reason)
         {
-            lock (_stateLock)
-            {
-                _viewerPin = GenerateViewerPin(_pin);
-                _sessions.Clear();
-                Interlocked.Increment(ref _authEpoch);
-                return _viewerPin;
-            }
+            return HttpResponseData.Json(status, new Dictionary<string, object> { { "ok", false }, { "error", reason } });
         }
 
         private static bool TryOpenSafeUrl(string url)
@@ -1724,6 +1787,7 @@ namespace NexLink.Core
 
         private void HandleWsConnected(WsClient client, HttpRequestData req)
         {
+            client.AuthEpoch = Interlocked.Read(ref _authEpoch);
             string clientIp = GetClientAuditIp(req);
             int retryAfter;
             if (!IsTrueLocal(req) && IsRateLimited(clientIp, out retryAfter))
@@ -1737,7 +1801,10 @@ namespace NexLink.Core
                 return;
             }
 
-            if (!IsAuthorized(req))
+            string mode;
+            bool requestView = req.Query.TryGetValue("mode", out mode) && string.Equals(mode, "view", StringComparison.OrdinalIgnoreCase);
+            bool viewer = IsViewerRequest(req);
+            if ((requestView && !viewer) || !IsAuthorized(req))
             {
                 RecordAuthFailure(clientIp);
                 _audit.Add("warn", "WS sai PIN", clientIp);
@@ -1753,9 +1820,21 @@ namespace NexLink.Core
             ClearAuthFailure(clientIp);
 
             bool trueLocal = IsTrueLocal(req);
-            client.IsReadOnly = IsViewerRequest(req) && !trueLocal;
+            client.IsReadOnly = viewer && (!trueLocal || client.Role == "mobile");
             client.IsAuthenticated = true;
-            client.IsAdminLocal = trueLocal && !client.IsReadOnly;
+            client.IsAdminLocal = trueLocal && !client.IsReadOnly && client.Role != "mobile";
+            string origin, authority;
+            Uri page;
+            client.CanExitApp = client.IsAdminLocal && client.Role == "desktop" && !viewer && !requestView &&
+                req.Headers.TryGetValue("origin", out origin) && Uri.TryCreate(origin, UriKind.Absolute, out page) &&
+                page.IsLoopback && req.Headers.TryGetValue("host", out authority) &&
+                string.Equals(page.Authority, authority, StringComparison.OrdinalIgnoreCase) &&
+                ((page.Scheme == "http" && page.Port == HttpPort) ||
+                 (page.Scheme == "https" && HttpsRunning && page.Port == HttpsPort));
+            if (!IsCurrent(client)) return;
+            string deviceKey;
+            client.DeviceKey = req.Query.TryGetValue("deviceKey", out deviceKey) &&
+                Regex.IsMatch(deviceKey, "^[a-fA-F0-9]{32}$") ? deviceKey : client.DeviceName;
             if (string.Equals(client.Role, "desktop", StringComparison.OrdinalIgnoreCase) && !client.IsAdminLocal)
             {
                 client.Role = "viewer";
@@ -1769,41 +1848,117 @@ namespace NexLink.Core
                 BroadcastAudit();
                 if (!client.IsReadOnly)
                 {
-                    tableProf = _extended.ApplyProfileOnConnect(client.DeviceName);
+                    tableProf = _extended.ApplyProfileOnConnect(client.DeviceKey);
                 }
             }
 
-            _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
+            var welcome = new Dictionary<string, object>
             {
                 { "type", "welcome" },
                 { "clientId", client.Id },
+                { "sessionCode", SessionCode(client) },
+                { "canExitApp", client.CanExitApp && ExitRequested != null },
                 { "readOnly", client.IsReadOnly },
-                { "status", BuildStatusSnapshot(client.IsAdminLocal) },
-                { "tableProfile", tableProf },
-                { "clipboard", _lastClipboard },
-                { "deckButtons", _deckProfiles.GetAll() },
-                { "activeWindow", _lastActiveWindow },
-                { "androidBattery", _lastBattery },
-                { "androidNotifications", _lastNotifications },
-                { "audit", _audit.GetAll() }
-            }));
+                { "status", client.IsReadOnly ? ViewerStatus() : BuildStatusSnapshot(client.IsAdminLocal) }
+            };
+            if (!client.IsReadOnly && client.Role != "stage")
+            {
+                welcome["tableProfile"] = tableProf;
+                welcome["clipboard"] = _lastClipboard;
+                welcome["deckButtons"] = _deckProfiles.GetAll();
+                welcome["activeWindow"] = _lastActiveWindow;
+                welcome["androidBattery"] = _lastBattery;
+                welcome["androidNotifications"] = _lastNotifications;
+                if (client.IsAdminLocal) welcome["audit"] = _audit.GetAll();
+            }
+            if (IsCurrent(client)) _server.SendText(client, Protocol.ToJson(welcome));
             _streamer.InvalidateLastFrame();
-            BroadcastStatus();
+        }
+
+        private static bool IsValidSnapshot(byte[] data)
+        {
+            if (data == null || data.Length < 4 || data[0] != 0xff || data[1] != 0xd8) return false;
+            try
+            {
+                using (var stream = new MemoryStream(data))
+                using (var image = Image.FromStream(stream, false, true))
+                    return image.Width > 0 && image.Height > 0;
+            }
+            catch (ArgumentException) { return false; }
+            catch (OutOfMemoryException) { return false; }
+        }
+
+        private static bool IsConfirmed(Dictionary<string, object> body)
+        {
+            object value;
+            return body.TryGetValue("confirmed", out value) && value is bool && (bool)value;
+        }
+
+        private bool ApplyPowerRequest(Dictionary<string, object> body)
+        {
+            if (Protocol.GetBool(body, "cancel", false))
+            {
+                _powerTimer.Cancel();
+                _audit.Add("info", "Hủy hẹn giờ nguồn", "Đã hủy hẹn giờ");
+            }
+            else
+            {
+                string action = PowerTimerService.NormalizeAction(Protocol.GetString(body, "action", ""));
+                object value;
+                if (!body.TryGetValue("minutes", out value) || !(value is int)) return false;
+                int minutes = (int)value;
+                if ((minutes == 0 && !IsConfirmed(body)) || !_powerTimer.Schedule(action, minutes)) return false;
+                _audit.Add("info", "Hẹn giờ nguồn PC", action + " (" + minutes + " phút)");
+            }
+            BroadcastAudit();
+            return true;
+        }
+
+        private void CommandResult(WsClient client, Dictionary<string, object> msg, bool ok, string reason = null)
+        {
+            object requestId;
+            msg.TryGetValue("requestId", out requestId);
+            _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
+            {
+                { "type", "command_result" }, { "command", Protocol.GetString(msg, "type", "") },
+                { "requestId", requestId }, { "ok", ok }, { "error", ok ? "" : reason ?? "Không thực hiện được lệnh." }
+            }));
         }
 
         private void HandleWsText(WsClient client, string message)
         {
-            if (client.IsClosed) return;
+            if (!IsCurrent(client)) return;
             Dictionary<string, object> msg = Protocol.ParseJson(message);
             string type = Protocol.GetString(msg, "type", "");
+            try { DispatchCommand(client, msg, type, message); }
+            catch (IOException) { CommandResult(client, msg, false, "Không thể lưu thay đổi."); }
+            catch (UnauthorizedAccessException) { CommandResult(client, msg, false, "Không có quyền ghi dữ liệu."); }
+            catch (ArgumentException) { CommandResult(client, msg, false, "Dữ liệu lệnh không hợp lệ."); }
+        }
+
+        private void DispatchCommand(WsClient client, Dictionary<string, object> msg, string type, string message)
+        {
 
             if (type == "ping")
             {
-                _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
+                HttpWebSocketServer.Enqueue(client, 1, Encoding.UTF8.GetBytes(Protocol.ToJson(new Dictionary<string, object>
                 {
                     { "type", "pong" },
                     { "t", Protocol.GetDouble(msg, "t", 0) }
-                }));
+                })));
+                long now = MonotonicMs();
+                if (client.Role == "mobile" && now - client.LastNetworkReportMs >= 1000)
+                {
+                    int rtt = Protocol.GetInt(msg, "rttMs", -1);
+                    int fps = Protocol.GetInt(msg, "displayFps", -1);
+                    if (rtt >= 0 && rtt <= 60000 && fps >= 0 && fps <= 240)
+                    {
+                        client.LastNetworkReportMs = now;
+                        _server.BroadcastAdminText(Protocol.ToJson(new {
+                            type = "network", id = client.Id, rttMs = rtt, displayFps = fps
+                        }));
+                    }
+                }
                 return;
             }
 
@@ -1838,6 +1993,31 @@ namespace NexLink.Core
 
             // Read-Only viewers cannot invoke any input, macro, clipboard, power, or handoff commands
             if (client.IsReadOnly) return;
+            if (type == "app_exit")
+            {
+                Action exit = ExitRequested;
+                if (!client.CanExitApp || !IsConfirmed(msg) || exit == null)
+                {
+                    CommandResult(client, msg, false, "Hãy xác nhận thoát trên máy tính đang chạy NexLink.");
+                    return;
+                }
+                if (Interlocked.Exchange(ref _exitPending, 1) == 0)
+                {
+                    _server.SendText(client, "{\"type\":\"app_exiting\"}");
+                    exit();
+                }
+                return;
+            }
+            if (_streamer.PinWindowEnabled && (type.StartsWith("mouse_", StringComparison.Ordinal) ||
+                type.StartsWith("key_", StringComparison.Ordinal) || type.StartsWith("gamepad_", StringComparison.Ordinal) ||
+                type == "deck_exec" || type == "macro") &&
+                _streamer.GetActiveCaptureBounds().IsEmpty)
+            {
+                InputInjector.ReleaseAllKeys(client.HeldKeys);
+                InputInjector.ReleaseAllMouseButtons(client.HeldMouseButtons);
+                CommandResult(client, msg, false, "Cửa sổ ghim không còn khả dụng.");
+                return;
+            }
 
             if (type == "deck_exec")
             {
@@ -1854,8 +2034,9 @@ namespace NexLink.Core
             {
                 double x = Protocol.GetDouble(msg, "x", 0.5);
                 double y = Protocol.GetDouble(msg, "y", 0.5);
-                InputInjector.MoveMouseNormalized(x, y, _streamer.GetActiveCaptureBounds());
-                SendCursorToClient(client);
+                Rectangle bounds = _streamer.GetActiveCaptureBounds();
+                if (bounds.IsEmpty) return;
+                InputInjector.MoveMouseNormalized(x, y, bounds);
                 return;
             }
 
@@ -1864,7 +2045,6 @@ namespace NexLink.Core
                 int dx = Protocol.GetInt(msg, "dx", 0);
                 int dy = Protocol.GetInt(msg, "dy", 0);
                 InputInjector.MoveMouseRelative(dx, dy);
-                SendCursorToClient(client);
                 return;
             }
 
@@ -1887,7 +2067,7 @@ namespace NexLink.Core
             if (type == "key_text")
             {
                 string text = Protocol.GetString(msg, "text", "");
-                InputInjector.TypeUnicodeText(text);
+                CommandResult(client, msg, InputInjector.TypeUnicodeText(text));
                 return;
             }
 
@@ -1907,7 +2087,8 @@ namespace NexLink.Core
             if (type == "clipboard_push")
             {
                 string text = Protocol.GetString(msg, "text", "");
-                if (ClipboardBridge.SetText(text))
+                bool copied = ClipboardBridge.SetText(text);
+                if (copied)
                 {
                     _lastClipboard = text;
                     BroadcastEvent("clipboard_update", new Dictionary<string, object>
@@ -1916,6 +2097,7 @@ namespace NexLink.Core
                         { "from", client.DeviceName }
                     });
                 }
+                CommandResult(client, msg, copied);
                 return;
             }
 
@@ -1973,41 +2155,49 @@ namespace NexLink.Core
 
             if (type == "adb_input" && string.Equals(client.Role, "desktop", StringComparison.OrdinalIgnoreCase))
             {
-                DispatchAdbInput(msg);
+                CommandResult(client, msg, DispatchAdbInput(msg));
                 return;
             }
 
             if (type == "laser_move")
             {
+                Rectangle bounds = _streamer.GetActiveCaptureBounds();
+                if (bounds.IsEmpty)
+                {
+                    _laser.HideLaser(client.Id);
+                    CommandResult(client, msg, false, "Cửa sổ ghim không còn khả dụng.");
+                    return;
+                }
                 double lx = Protocol.GetDouble(msg, "x", 0.5);
                 double ly = Protocol.GetDouble(msg, "y", 0.5);
                 string color = Protocol.GetString(msg, "color", "red");
-                _laser.ShowLaser(lx, ly, _streamer.GetActiveMonitorBounds(), color);
+                _laser.ShowLaser(client.Id, lx, ly, bounds, color, Protocol.GetBool(msg, "hold", false));
                 return;
             }
 
             if (type == "laser_hide")
             {
-                _laser.HideLaser();
+                _laser.HideLaser(client.Id);
                 return;
             }
 
             if (type == "keep_awake")
             {
-                SetKeepAwake(Protocol.GetBool(msg, "enabled", !_keepAwake));
+                _keepAwake = Protocol.GetBool(msg, "enabled", !_keepAwake);
                 BroadcastStatus();
+                CommandResult(client, msg, true);
                 return;
             }
 
             if (type == "ocr_quick")
             {
-                ThreadPool.QueueUserWorkItem(delegate
+                QueueResult(client, "ocr_result", delegate
                 {
                     int w, h;
                     byte[] jpg = _streamer.CaptureJpegFrame(out w, out h);
                     string err;
                     string txt = OcrAiService.ExtractTextFromImageBytes(jpg, out err);
-                    if (!string.IsNullOrEmpty(txt))
+                    if (IsCurrent(client) && !string.IsNullOrEmpty(txt))
                     {
                         if (ClipboardBridge.SetText(txt))
                         {
@@ -2015,12 +2205,7 @@ namespace NexLink.Core
                             BroadcastEvent("clipboard_update", new Dictionary<string, object> { { "text", txt }, { "from", "OCR" } });
                         }
                     }
-                    _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
-                    {
-                        { "type", "ocr_result" },
-                        { "text", txt },
-                        { "error", err ?? "" }
-                    }));
+                    return new Dictionary<string, object> { { "text", txt }, { "error", err ?? "" } };
                 });
                 return;
             }
@@ -2048,7 +2233,10 @@ namespace NexLink.Core
             {
                 string key = Protocol.GetString(msg, "key", "");
                 bool down = Protocol.GetBool(msg, "down", true);
-                InputInjector.SetKeyHold(key, down);
+                ushort vk;
+                if (InputInjector.TryResolveKey(key, out vk) &&
+                    (down ? client.HeldKeys.Add(vk) : client.HeldKeys.Remove(vk)))
+                    InputInjector.SetKeyHold(key, down);
                 return;
             }
 
@@ -2061,39 +2249,27 @@ namespace NexLink.Core
 
             if (type == "handoff_open_url")
             {
-                TryOpenSafeUrl(Protocol.GetString(msg, "url", ""));
+                CommandResult(client, msg, TryOpenSafeUrl(Protocol.GetString(msg, "url", "")));
                 return;
             }
 
             if (type == "power_timer")
             {
-                bool cancel = Protocol.GetBool(msg, "cancel", false);
-                if (cancel) _powerTimer.Cancel();
-                else _powerTimer.Schedule(Protocol.GetString(msg, "action", "sleep"), Protocol.GetInt(msg, "minutes", 0));
+                CommandResult(client, msg, ApplyPowerRequest(msg));
                 return;
             }
 
             if (type == "ai_copilot")
             {
                 string question = Protocol.GetString(msg, "question", "");
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Dictionary<string, object> res = RunScreenCoPilot(question);
-                    res["type"] = "ai_copilot_result";
-                    if (!client.IsClosed) _server.SendText(client, Protocol.ToJson(res));
-                });
+                QueueResult(client, "ai_copilot_result", () => RunScreenCoPilot(question));
                 return;
             }
 
             if (type == "voice_intent")
             {
                 string spoken = Protocol.GetString(msg, "text", "");
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Dictionary<string, object> res = RunVoiceIntent(spoken);
-                    res["type"] = "voice_intent_result";
-                    if (!client.IsClosed) _server.SendText(client, Protocol.ToJson(res));
-                });
+                QueueResult(client, "voice_intent_result", () => RunVoiceIntent(spoken, IsConfirmed(msg), client));
                 return;
             }
 
@@ -2118,6 +2294,7 @@ namespace NexLink.Core
                 _extended.SetDisplayMode(mode, stopExt, out summary);
                 BroadcastEvent("extended_notice", new Dictionary<string, object> { { "kind", "mode" }, { "message", summary }, { "count", 0 } });
                 BroadcastStatus();
+                CommandResult(client, msg, true);
                 return;
             }
 
@@ -2143,7 +2320,7 @@ namespace NexLink.Core
 
             if (type == "display_profile_save")
             {
-                string dev = Protocol.GetString(msg, "device", client.DeviceName);
+                string dev = client.DeviceKey ?? client.DeviceName;
                 string dMode = Protocol.GetString(msg, "displayMode", "");
                 string ori = Protocol.GetString(msg, "orientation", "portrait");
                 string side = Protocol.GetString(msg, "deskSide", "right");
@@ -2151,18 +2328,26 @@ namespace NexLink.Core
                 double zoom = Protocol.GetDouble(msg, "zoomScale", 1.0);
                 _extended.SaveDeviceProfile(dev, dMode, ori, side, preset, zoom);
                 BroadcastStatus();
+                CommandResult(client, msg, true);
                 return;
             }
         }
 
-        private void SetKeepAwake(bool enabled)
+        private void QueueResult(WsClient client, string type, Func<Dictionary<string, object>> work)
         {
-            _keepAwake = enabled;
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                SetThreadExecutionState(enabled ? (ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
-            }
-            catch { }
+                if (!IsCurrent(client)) return;
+                Dictionary<string, object> result;
+                try { result = work(); }
+                catch (Exception ex)
+                {
+                    _audit.Add("warn", type, ex.GetType().Name);
+                    result = new Dictionary<string, object> { { "ok", false }, { "error", "Không xử lý được yêu cầu." } };
+                }
+                result["type"] = type;
+                if (IsCurrent(client)) _server.SendText(client, Protocol.ToJson(result));
+            });
         }
 
         private bool DispatchAdbInput(Dictionary<string, object> msg)
@@ -2194,7 +2379,13 @@ namespace NexLink.Core
 
         private void HandleWsBinary(WsClient client, byte[] data)
         {
-            if (client.IsClosed || client.IsReadOnly || data == null || data.Length < 9) return;
+            if (!IsCurrent(client) || client.IsReadOnly) return;
+            PublishCameraFrame(client.Id, data);
+        }
+
+        private void PublishCameraFrame(string sourceId, byte[] data)
+        {
+            if (data == null || data.Length < 9) return;
             if (data[0] == Protocol.FRAME_PHONE_MIRROR)
             {
                 byte[] jpg = new byte[data.Length - 9];
@@ -2204,7 +2395,7 @@ namespace NexLink.Core
                 {
                     DateTime now = DateTime.UtcNow;
                     bool currentIsAlive = !string.IsNullOrEmpty(_activeCamClientId) &&
-                                          !string.Equals(_activeCamClientId, client.Id, StringComparison.Ordinal) &&
+                                          !string.Equals(_activeCamClientId, sourceId, StringComparison.Ordinal) &&
                                           _lastPhoneMirrorUtc != DateTime.MinValue &&
                                           (now - _lastPhoneMirrorUtc).TotalSeconds < 3.5;
                     if (currentIsAlive)
@@ -2212,9 +2403,9 @@ namespace NexLink.Core
                         // Lock onto active camera source so two simultaneous phones don't interleave or corrupt MotionDetector
                         return;
                     }
-                    if (!string.Equals(_activeCamClientId, client.Id, StringComparison.Ordinal))
+                    if (!string.Equals(_activeCamClientId, sourceId, StringComparison.Ordinal))
                     {
-                        _activeCamClientId = client.Id;
+                        _activeCamClientId = sourceId;
                         _motionDetector.Reset();
                     }
                     _lastPhoneMirrorJpeg = jpg;
@@ -2243,33 +2434,30 @@ namespace NexLink.Core
             }
         }
 
+        private void ClearCamera(string sourceId)
+        {
+            lock (_camLock)
+            {
+                if (!string.Equals(_activeCamClientId, sourceId, StringComparison.Ordinal)) return;
+                _activeCamClientId = "";
+                _lastPhoneMirrorJpeg = null;
+                _lastPhoneMirrorUtc = DateTime.MinValue;
+                _motionDetector.Reset();
+            }
+            BroadcastEvent("phone_mirror_meta", new Dictionary<string, object>
+            {
+                { "active", false }, { "clientId", sourceId }
+            });
+        }
+
         private void HandleWsDisconnected(WsClient client)
         {
+            _laser.HideLaser(client.Id);
             try { InputInjector.ReleaseAllKeys(client.HeldKeys); } catch { }
             try { InputInjector.ReleaseAllMouseButtons(client.HeldMouseButtons); } catch { }
             if (string.Equals(client.Role, "mobile", StringComparison.OrdinalIgnoreCase))
             {
-                bool shouldClearCam = false;
-                lock (_camLock)
-                {
-                    if (string.Equals(_activeCamClientId, client.Id, StringComparison.Ordinal))
-                    {
-                        _activeCamClientId = "";
-                        _lastPhoneMirrorJpeg = null;
-                        _lastPhoneMirrorUtc = DateTime.MinValue;
-                        _motionDetector.Reset();
-                        shouldClearCam = true;
-                    }
-                }
-                if (shouldClearCam)
-                {
-                    BroadcastEvent("phone_mirror_meta", new Dictionary<string, object>
-                    {
-                        { "active", false },
-                        { "clientId", client.Id }
-                    });
-                }
-
+                ClearCamera(client.Id);
                 List<WsClient> rem = _server.GetClientsSnapshot();
                 int activeMobiles = 0;
                 for (int i = 0; i < rem.Count; i++)
@@ -2320,6 +2508,7 @@ namespace NexLink.Core
             {
                 if (Interlocked.Read(ref _panicEpoch) != startPanicEpoch) break;
                 if (!streamIsLocal && Interlocked.Read(ref _authEpoch) != startAuthEpoch) break;
+                if (req.PeerClosed()) break;
                 try
                 {
                     byte[] cur = null;
@@ -2463,7 +2652,7 @@ namespace NexLink.Core
             bool ok = !string.IsNullOrEmpty(savedName);
             if (ok)
             {
-                _audit.Add("info", "Lưu Replay 30s", savedName + " (" + count + " khung hình)");
+                _audit.Add("info", "Lưu Replay", savedName + " (" + count + " khung hình)");
                 BroadcastAudit();
                 BroadcastEvent("files_updated", new Dictionary<string, object> { { "saved", savedName }, { "bucket", "received" } });
                 BroadcastEvent("replay_saved", new Dictionary<string, object> { { "ok", true }, { "name", savedName }, { "frames", count } });
@@ -2514,6 +2703,7 @@ namespace NexLink.Core
             Stopwatch fpsWatch = Stopwatch.StartNew();
             Stopwatch keyframeWatch = Stopwatch.StartNew();
             Stopwatch replaySampleWatch = Stopwatch.StartNew();
+            Stopwatch replayStatusWatch = Stopwatch.StartNew();
             int frameCount = 0;
             long byteSum = 0;
             double lastCx = -1, lastCy = -1;
@@ -2537,10 +2727,27 @@ namespace NexLink.Core
                         }
                     }
 
-                    if (!anyWatcher && !anyStage)
+                    if (clients.Count > 0 && replayStatusWatch.ElapsedMilliseconds >= 1000)
                     {
-                        _actualFps = 0;
-                        _bytesPerSec = 0;
+                        replayStatusWatch.Restart();
+                        BroadcastEvent("replay_status", _replay.GetStatus());
+                    }
+                    bool idle = !anyWatcher && !anyStage;
+                    if (idle || _streamer.Paused)
+                    {
+                        lastCx = lastCy = -1;
+                        if (_actualFps != 0 || _bytesPerSec != 0 || frameCount > 0)
+                        {
+                            _actualFps = 0;
+                            _bytesPerSec = 0;
+                            frameCount = 0;
+                            byteSum = 0;
+                            BroadcastTelemetry(false);
+                        }
+                        fpsWatch.Restart();
+                    }
+                    if (idle)
+                    {
                         if (_replay.Enabled && !_streamer.Paused && replaySampleWatch.ElapsedMilliseconds >= 150)
                         {
                             replaySampleWatch.Restart();
@@ -2554,8 +2761,6 @@ namespace NexLink.Core
 
                     if (_streamer.Paused)
                     {
-                        _actualFps = 0;
-                        _bytesPerSec = 0;
                         Thread.Sleep(120);
                         continue;
                     }
@@ -2594,18 +2799,20 @@ namespace NexLink.Core
                             uint ts = (uint)(Environment.TickCount & 0x7FFFFFFF);
                             packet = Protocol.PackMediaFrame(Protocol.FRAME_LAPTOP_SCREEN, w, h, ts, jpeg);
                         }
-                        Stopwatch sendWatch = Stopwatch.StartNew();
+                        // Writes run on individual clients. Enqueue time does not reflect network congestion.
+                        int writeMs = 0;
+                        foreach (WsClient recipient in clients)
+                            writeMs = Math.Max(writeMs, Interlocked.Exchange(ref recipient.ScreenWriteMs, 0));
                         if (anyWatcher) _server.BroadcastBinary("mobile", true, packet);
                         if (anyStage) _server.BroadcastBinary("stage", false, packet);
-                        sendWatch.Stop();
-                        _streamer.ReportSendLatencyMs(sendWatch.ElapsedMilliseconds, packet.Length);
+                        _streamer.ReportSendLatencyMs(writeMs, MonotonicMs());
                         frameCount++;
                         byteSum += packet.Length;
                     }
 
                     double cx, cy;
-                    if (_streamer.TryGetNormalizedCursor(out cx, out cy) &&
-                        (Math.Abs(cx - lastCx) > 0.0012 || Math.Abs(cy - lastCy) > 0.0012))
+                    if (anyWatcher && _streamer.TryGetNormalizedCursor(out cx, out cy) &&
+                        (cx != lastCx || cy != lastCy))
                     {
                         lastCx = cx;
                         lastCy = cy;
@@ -2625,7 +2832,7 @@ namespace NexLink.Core
                         frameCount = 0;
                         byteSum = 0;
                         fpsWatch.Restart();
-                        BroadcastTelemetry();
+                        BroadcastTelemetry(_streamer.AdjustingQuality);
                     }
 
                     int targetMs = Math.Max(16, 1000 / Math.Max(1, _streamer.TargetFps));
@@ -2736,13 +2943,12 @@ namespace NexLink.Core
                         if (!string.IsNullOrEmpty(adbPath))
                         {
                             AdbStatusSnapshot st = _adb.GetStatus();
-                            string activeSerial = null;
+                            string activeSerial = st.GetSyncSerial();
                             string usbSerial = null;
                             for (int i = 0; i < st.Devices.Count; i++)
                             {
                                 if (st.Devices[i].State == "device")
                                 {
-                                    if (activeSerial == null) activeSerial = st.Devices[i].Serial;
                                     if (usbSerial == null && st.Devices[i].Transport == "USB") usbSerial = st.Devices[i].Serial;
                                 }
                             }
@@ -2750,13 +2956,16 @@ namespace NexLink.Core
                             {
                                 _lastUsbReversedSerial = "";
                             }
-                            else if (!string.Equals(usbSerial, _lastUsbReversedSerial, StringComparison.Ordinal))
+                            else if (!string.Equals(usbSerial, _lastUsbReversedSerial, StringComparison.Ordinal) ||
+                                     _lastUsbHttpsPort != _server.HttpsPort)
                             {
                                 bool revOk;
-                                _adb.EnableUsbReverse(usbSerial, _server.HttpPort, _server.HttpsPort, out revOk);
+                                int httpsPort = _server.HttpsPort;
+                                _adb.EnableUsbReverse(usbSerial, _server.HttpPort, httpsPort, out revOk);
                                 if (revOk)
                                 {
                                     _lastUsbReversedSerial = usbSerial;
+                                    _lastUsbHttpsPort = httpsPort;
                                     _audit.Add("info", "Tự động bật USB 1ms", usbSerial + " -> 127.0.0.1:" + _server.HttpPort);
                                     BroadcastAudit();
                                 }
@@ -2790,18 +2999,19 @@ namespace NexLink.Core
                                     string newestImg = _adb.GetNewestPhoneMediaPath(adbPath, activeSerial);
                                     if (!string.IsNullOrEmpty(newestImg))
                                     {
-                                        if (string.IsNullOrEmpty(_lastAutoPhotoPath))
+                                        if (_lastAutoPhotoSerial != activeSerial || string.IsNullOrEmpty(_lastAutoPhotoPath))
                                         {
                                             _lastAutoPhotoPath = newestImg;
+                                            _lastAutoPhotoSerial = activeSerial;
                                         }
                                         else if (!string.Equals(newestImg, _lastAutoPhotoPath, StringComparison.Ordinal))
                                         {
-                                            _lastAutoPhotoPath = newestImg;
                                             byte[] imgBytes = _adb.PullFileBytes(adbPath, activeSerial, newestImg);
-                                            if (imgBytes != null && imgBytes.Length > 32)
+                                            if (_running && _autoPhotoClip && imgBytes != null && imgBytes.Length > 32)
                                             {
                                                 string photoName = "phone_" + Path.GetFileName(newestImg);
                                                 string savedPhoto = _files.SaveFile("received", photoName, imgBytes);
+                                                _lastAutoPhotoPath = newestImg;
                                                 bool clipOk = ClipboardBridge.SetImageBytes(imgBytes);
                                                 BroadcastEvent("files_updated", new Dictionary<string, object> { { "saved", savedPhoto }, { "bucket", "received" } });
                                                 BroadcastEvent("instant_photo", new Dictionary<string, object> { { "name", savedPhoto }, { "copiedToClipboard", clipOk } });
@@ -2815,7 +3025,6 @@ namespace NexLink.Core
                     catch { }
                 }
 
-                // Proximity Auto-Lock check
                 try
                 {
                     int mobileCount = 0;
@@ -2861,6 +3070,8 @@ namespace NexLink.Core
                 Thread.Sleep(750);
                 try
                 {
+                    // Reset idle timers only while enabled. HTTP and socket workers can exit or be reused.
+                    if (_keepAwake && _running) SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
                     string current = ClipboardBridge.GetText();
                     if (!string.Equals(current, _lastClipboard, StringComparison.Ordinal))
                     {
@@ -2876,20 +3087,6 @@ namespace NexLink.Core
             }
         }
 
-        private void SendCursorToClient(WsClient client)
-        {
-            double cx, cy;
-            if (client != null && !client.IsClosed && _streamer.TryGetNormalizedCursor(out cx, out cy))
-            {
-                _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
-                {
-                    { "type", "cursor" },
-                    { "x", Math.Round(cx, 4) },
-                    { "y", Math.Round(cy, 4) }
-                }));
-            }
-        }
-
         private void BroadcastStatus()
         {
             _server.BroadcastAdminText(Protocol.ToJson(new Dictionary<string, object>
@@ -2902,15 +3099,26 @@ namespace NexLink.Core
                 { "type", "status" },
                 { "status", BuildStatusSnapshot(false) }
             });
-            _server.BroadcastText("mobile", safeStatusJson);
-            _server.BroadcastText("stage", safeStatusJson);
+            _server.BroadcastText("mobile", safeStatusJson, false);
+            _server.BroadcastText("stage", safeStatusJson, false);
+            string viewerJson = null;
+            foreach (WsClient c in _server.GetClientsSnapshot())
+            {
+                if (!c.IsReadOnly || !IsCurrent(c)) continue;
+                if (viewerJson == null) viewerJson = Protocol.ToJson(new Dictionary<string, object>
+                {
+                    { "type", "status" }, { "status", ViewerStatus() }
+                });
+                HttpWebSocketServer.Enqueue(c, 1, Encoding.UTF8.GetBytes(viewerJson));
+            }
         }
 
-        private void BroadcastTelemetry()
+        private void BroadcastTelemetry(bool adjusting)
         {
             _server.BroadcastText(null, Protocol.ToJson(new Dictionary<string, object>
             {
                 { "type", "telemetry" },
+                { "adjusting", adjusting },
                 { "fps", _actualFps },
                 { "bytesPerSec", _bytesPerSec },
                 { "skippedFrames", _streamer.SkippedFrames }
@@ -2921,7 +3129,22 @@ namespace NexLink.Core
         {
             if (data == null) data = new Dictionary<string, object>();
             data["type"] = type;
-            _server.BroadcastText(null, Protocol.ToJson(data));
+            _server.BroadcastText(null, Protocol.ToJson(data), type == "studio_mode" || type == "phone_mirror_meta");
+        }
+
+        private Dictionary<string, object> ViewerStatus()
+        {
+            var status = BuildStatusSnapshot(false);
+            var limited = new Dictionary<string, object>();
+            foreach (string name in new[] { "stream", "monitors", "studioMode", "camOnline", "pinRequired", "version" })
+                limited[name] = status[name];
+            return limited;
+        }
+
+        private static string SessionCode(WsClient client)
+        {
+            string id = client.Id ?? "";
+            return id.Substring(0, Math.Min(6, id.Length)).ToUpperInvariant();
         }
 
         public Dictionary<string, object> BuildStatusSnapshot(bool includePin)
@@ -2939,11 +3162,14 @@ namespace NexLink.Core
                     { "deviceName", c.DeviceName },
                     { "remoteIp", cleanIp },
                     { "wantsStream", c.WantsStream },
+                    { "sessionCode", SessionCode(c) },
+                    { "readOnly", c.IsReadOnly },
                     { "framesSent", c.FramesSent }
                 });
             }
 
             Dictionary<string, object> snap = new Dictionary<string, object>();
+            snap["version"] = typeof(NexLinkHost).Assembly.GetName().Version.ToString();
             snap["machineName"] = Environment.MachineName;
             snap["httpPort"] = _server.HttpPort;
             snap["httpsPort"] = _server.HttpsPort;
@@ -2983,14 +3209,7 @@ namespace NexLink.Core
             snap["motionAlertEnabled"] = _motionAlertEnabled;
             snap["studioMode"] = _studioMode;
             snap["camOnline"] = _lastPhoneMirrorUtc != DateTime.MinValue && (DateTime.UtcNow - _lastPhoneMirrorUtc).TotalSeconds < 3.5;
-            snap["replay"] = new Dictionary<string, object>
-            {
-                { "enabled", _replay.Enabled },
-                { "privacyPaused", _replay.PrivacyPaused },
-                { "bufferedFrames", _replay.BufferedFrames },
-                { "bufferedMB", Math.Round(_replay.BufferedBytes / 1048576.0, 1) },
-                { "savedCount", _replay.SavedCount }
-            };
+            snap["replay"] = _replay.GetStatus();
             snap["teleprompter"] = new Dictionary<string, object>
             {
                 { "text", _teleprompterText },
@@ -3002,7 +3221,9 @@ namespace NexLink.Core
             {
                 snap["pin"] = _pin;
                 snap["viewerPin"] = _viewerPin;
-                snap["appSettings"] = _settings.GetSnapshot();
+                var settings = _settings.GetSnapshot();
+                snap["appSettings"] = settings;
+                snap["privacyConfigured"] = settings.PrivacyConfigured;
                 snap["dataDir"] = _dataDir;
                 snap["receivedDir"] = _files.ReceivedDir;
                 snap["sharedDir"] = _files.SharedDir;
@@ -3019,22 +3240,15 @@ namespace NexLink.Core
             _streamer.FocusActiveWindow = s.FocusActiveWindow;
             _streamer.InvalidateLastFrame();
 
-            lock (_stateLock)
-            {
-                _pinRequired = _tunnel.Running ? true : s.PinRequired;
-                if (s.KeepFixedPin && !string.IsNullOrEmpty(s.FixedPin) && _pin != s.FixedPin)
-                {
-                    _pin = s.FixedPin;
-                    _viewerPin = GenerateViewerPin(_pin);
-                    _sessions.Clear();
-                }
-            }
-            SetKeepAwake(s.KeepAwake);
+            SetPinPolicy(_tunnel.Running || s.PinRequired, s.KeepFixedPin ? s.FixedPin : null);
+            _keepAwake = s.KeepAwake;
             _proximityLock = s.ProximityLock;
             _proximityDelaySec = s.ProximityDelaySec;
+            if (_autoPhotoClip != s.AutoPhotoClip) _lastAutoPhotoPath = "";
             _autoPhotoClip = s.AutoPhotoClip;
+            _replay.SetMaxBytes(Math.Max(32, s.ReplayMaxMb) * 1024L * 1024L);
             _replay.SetEnabled(s.ReplayEnabled);
-            _edgeSwitch.Configure(s.EdgeSwitchEnabled, s.EdgeSwitchSide, "");
+            _edgeSwitch.Configure(s.EdgeSwitchEnabled, s.EdgeSwitchSide, null);
             _files.SetBaseRoot(s.CustomFilesRoot);
         }
 
@@ -3087,7 +3301,22 @@ namespace NexLink.Core
             };
         }
 
-        private Dictionary<string, object> RunVoiceIntent(string spoken)
+        private static Dictionary<string, object> VoiceError(string message)
+        {
+            return new Dictionary<string, object> { { "ok", false }, { "summary", message } };
+        }
+
+        private Dictionary<string, object> RunVoiceIntent(string spoken, bool confirmed, WsClient client)
+        {
+            try { return ProcessVoiceIntent(spoken, confirmed, client); }
+            catch (Exception ex)
+            {
+                _audit.Add("warn", "Không thể thực hiện lệnh thoại", ex.GetType().Name);
+                return VoiceError("Không thể xử lý câu lệnh. Hãy thử lại.");
+            }
+        }
+
+        private Dictionary<string, object> ProcessVoiceIntent(string spoken, bool confirmed, WsClient client)
         {
             string raw = (spoken ?? "").Trim();
             if (string.IsNullOrEmpty(raw))
@@ -3095,6 +3324,32 @@ namespace NexLink.Core
                 return new Dictionary<string, object> { { "ok", false }, { "summary", "Không nghe rõ câu lệnh." } };
             }
 
+            string lower = raw.ToLowerInvariant();
+            if (Regex.IsMatch(lower, @"\b(đừng|không|chớ|khỏi|hủy|huỷ|ngừng|never|don't|do not)\b"))
+                return VoiceError("Đã bỏ qua câu phủ định. Không thực hiện lệnh.");
+            if (Regex.IsMatch(lower, @"\b(tắt màn hình|tắt máy|khóa máy|khoá máy|ngủ|sleep|shutdown|hẹn)\b"))
+            {
+                const string actionPattern = @"(?<action>tắt màn hình|khóa máy|khoá máy|ngủ|sleep|tắt máy)";
+                const string minutesPattern = @"(?<mins>[0-9]+)\s*(?:phút|min)";
+                Match cmd = Regex.Match(lower, @"^(?:ra lệnh\s+)?(?:hẹn\s+)?(?:" +
+                    actionPattern + @"(?:\s+(?:sau\s+)?" + minutesPattern + @")?|" +
+                    minutesPattern + @"\s+" + actionPattern + @")[.!?]?$");
+                if (!cmd.Success || !confirmed) return VoiceError("Cần xác nhận lệnh nguồn rõ ràng.");
+                int minutes = 0;
+                if (cmd.Groups["mins"].Success &&
+                    (!int.TryParse(cmd.Groups["mins"].Value, out minutes) || minutes < 1 || minutes > 720))
+                    return VoiceError("Thời gian phải từ 1 đến 720 phút.");
+                if (minutes == 0 && lower.Contains("hẹn")) return VoiceError("Thiếu số phút cần hẹn.");
+                string label = cmd.Groups["action"].Value;
+                string action = label == "tắt máy" ? "shutdown" : label == "tắt màn hình" ? "monitor_off" :
+                    label.EndsWith("máy") ? "lock" : "sleep";
+                if (!_powerTimer.Schedule(action, minutes)) return VoiceError("Không thực hiện được lệnh nguồn.");
+                return new Dictionary<string, object>
+                {
+                    { "ok", true }, { "mode", "instant" },
+                    { "summary", minutes > 0 ? "Đã hẹn " + label + " sau " + minutes + " phút" : "Đã gửi lệnh " + label }
+                };
+            }
             string quickSummary = TryQuickVoiceActions(raw);
             if (!string.IsNullOrEmpty(quickSummary))
             {
@@ -3120,17 +3375,18 @@ namespace NexLink.Core
 
             string jsonText = ExtractFirstJsonObject(aiRaw);
             Dictionary<string, object> act = Protocol.ParseJson(jsonText);
+            if (act.Count == 0 || (client != null && !IsCurrent(client))) return VoiceError("Phản hồi AI không hợp lệ hoặc phiên đã kết thúc.");
             string summary = Protocol.GetString(act, "summary", "Đã thực thi lệnh AI");
             string openUrl = Protocol.GetString(act, "openUrl", "");
             string pwrAction = Protocol.GetString(act, "powerAction", "");
-            int pwrMin = Protocol.GetInt(act, "powerMinutes", 0);
             string keyCombo = Protocol.GetString(act, "keyCombo", "");
             string typeText = Protocol.GetString(act, "typeText", "");
 
-            if (!string.IsNullOrEmpty(openUrl)) TryOpenSafeUrl(openUrl);
-            if (!string.IsNullOrEmpty(pwrAction)) _powerTimer.Schedule(pwrAction, pwrMin);
-            if (!string.IsNullOrEmpty(keyCombo)) InputInjector.SendKeyCombo(keyCombo);
-            if (!string.IsNullOrEmpty(typeText)) InputInjector.TypeUnicodeText(typeText);
+            // Power operations require a literal, confirmed request, never an AI inference.
+            if (!string.IsNullOrEmpty(pwrAction)) return VoiceError("Hãy dùng nút nguồn để xác nhận thao tác.");
+            if (!string.IsNullOrEmpty(openUrl) && !TryOpenSafeUrl(openUrl)) return VoiceError("Không thể mở liên kết.");
+            if (!string.IsNullOrEmpty(keyCombo) && !InputInjector.SendKeyCombo(keyCombo)) return VoiceError("Không gửi được phím.");
+            if (!string.IsNullOrEmpty(typeText) && !InputInjector.TypeUnicodeText(typeText)) return VoiceError("Không nhập được nội dung.");
 
             return new Dictionary<string, object>
             {
@@ -3149,17 +3405,14 @@ namespace NexLink.Core
             else if (lower.Contains("facebook")) { TryOpenSafeUrl("https://www.facebook.com"); done.Add("Mở Facebook"); }
             else if (lower.Contains("google")) { TryOpenSafeUrl("https://www.google.com"); done.Add("Mở Google"); }
 
-            Match hm = Regex.Match(lower, @"(\d+)\s*(phút|min)");
-            int mins = hm.Success ? int.Parse(hm.Groups[1].Value) : 0;
-            if (lower.Contains("tắt màn hình")) { _powerTimer.Schedule("monitor_off", mins); done.Add(mins > 0 ? ("Hẹn " + mins + "p tắt màn hình") : "Tắt màn hình"); }
-            else if (lower.Contains("khóa máy") || lower.Contains("khoá máy")) { _powerTimer.Schedule("lock", mins); done.Add(mins > 0 ? ("Hẹn " + mins + "p khóa máy") : "Khóa máy"); }
-            else if (lower.Contains("ngủ") || lower.Contains("sleep")) { _powerTimer.Schedule("sleep", mins); done.Add(mins > 0 ? ("Hẹn " + mins + "p ngủ") : "Đưa PC về Sleep"); }
-            else if (lower.Contains("tắt máy") && mins > 0) { _powerTimer.Schedule("shutdown", mins); done.Add("Hẹn " + mins + "p tắt máy"); }
-
             if (lower.Contains("tăng âm")) { InputInjector.SendKeyCombo("VOLUME_UP"); done.Add("Tăng âm lượng"); }
             else if (lower.Contains("giảm âm")) { InputInjector.SendKeyCombo("VOLUME_DOWN"); done.Add("Giảm âm lượng"); }
             else if (lower.Contains("tạm dừng") || lower.Contains("dừng nhạc") || lower.Contains("phát nhạc")) { InputInjector.SendKeyCombo("MEDIA_PLAY_PAUSE"); done.Add("Play/Pause Media"); }
-            else if (lower.Contains("chụp màn hình")) { InputInjector.SendKeyCombo("WIN+PRINT"); done.Add("Chụp màn hình PC"); }
+            else if (lower.Contains("chụp màn hình"))
+            {
+                if (!InputInjector.SendKeyCombo("WIN+PRINTSCREEN")) throw new InvalidOperationException("PrintScreen failed");
+                done.Add("Chụp màn hình PC");
+            }
 
             return done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
         }
@@ -3168,50 +3421,47 @@ namespace NexLink.Core
         {
             if (string.IsNullOrEmpty(raw)) return "{}";
             int s = raw.IndexOf('{');
-            int e = raw.LastIndexOf('}');
-            if (s >= 0 && e > s) return raw.Substring(s, e - s + 1);
+            if (s < 0) return "{}";
+            int depth = 0;
+            bool quoted = false;
+            for (int i = s; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (quoted && ch == '\\') { i++; continue; }
+                if (ch == '"') quoted = !quoted;
+                if (quoted) continue;
+                if (ch == '{') depth++;
+                if (ch == '}' && --depth == 0) return raw.Substring(s, i - s + 1);
+            }
             return "{}";
         }
 
         private HttpResponseData ServeWebFile(string relativePath)
         {
             string normalized = (relativePath ?? "").TrimStart('/');
-            string clean = normalized.Replace('/', Path.DirectorySeparatorChar);
-            string full = Path.GetFullPath(Path.Combine(_webDir, clean));
-            if (Directory.Exists(_webDir) &&
-                full.StartsWith(_webDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
-                File.Exists(full))
-            {
-                HttpResponseData resp = new HttpResponseData();
-                resp.StatusCode = 200;
-                resp.StatusText = "OK";
-                resp.ContentType = GetMimeType(full);
-                resp.Body = File.ReadAllBytes(full);
-                resp.ExtraHeaders["Cache-Control"] = "no-cache";
-                return resp;
-            }
-
+            // A previous installation can leave incompatible scripts in bin/web.
             string resName = "web." + normalized.Replace('/', '.');
-            Assembly asm = Assembly.GetExecutingAssembly();
-            using (Stream rs = asm.GetManifestResourceStream(resName))
+            var resp = new HttpResponseData { StatusCode = 200, StatusText = "OK", ContentType = GetMimeType(normalized) };
+            using (Stream rs = Assembly.GetExecutingAssembly().GetManifestResourceStream(resName))
             {
                 if (rs != null)
                 {
                     using (MemoryStream ms = new MemoryStream())
                     {
                         rs.CopyTo(ms);
-                        HttpResponseData resp = new HttpResponseData();
-                        resp.StatusCode = 200;
-                        resp.StatusText = "OK";
-                        resp.ContentType = GetMimeType(normalized);
                         resp.Body = ms.ToArray();
-                        resp.ExtraHeaders["Cache-Control"] = "no-cache";
-                        return resp;
                     }
                 }
+                else
+                {
+                    string full = Path.GetFullPath(Path.Combine(_webDir, normalized.Replace('/', Path.DirectorySeparatorChar)));
+                    if (!full.StartsWith(_webDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+                        return HttpResponseData.Text(404, "Web asset not found: " + relativePath, "text/plain");
+                    resp.Body = File.ReadAllBytes(full);
+                }
             }
-
-            return HttpResponseData.Text(404, "Web asset not found: " + relativePath, "text/plain");
+            resp.ExtraHeaders["Cache-Control"] = "no-cache";
+            return resp;
         }
 
         private static string GetMimeType(string filePath)

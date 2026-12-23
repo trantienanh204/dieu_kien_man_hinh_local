@@ -6,9 +6,6 @@ using System.Runtime.InteropServices;
 
 namespace NexLink.Core
 {
-    /// <summary>
-    /// Lightweight frame-to-frame luminance motion detector for Security Cam mode on Phone -> PC stream.
-    /// </summary>
     public class MotionDetector
     {
         private byte[] _prevGrid;

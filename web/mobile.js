@@ -2,8 +2,11 @@
   "use strict";
 
   var params = new URLSearchParams(location.search);
-  var pin = params.get("pin") || localStorage.getItem("nexlink_pin") || "";
   var connectMode = params.get("mode") || "";
+  var pin = params.get("pin") || "";
+  if (!pin && connectMode.toLowerCase() !== "view") {
+    try { pin = localStorage.getItem("nexlink_pin") || ""; } catch (e) {}
+  }
   if (params.has("pin") && window.history && window.history.replaceState) {
     try {
       var cleanUrl = location.pathname + (connectMode ? ("?mode=" + encodeURIComponent(connectMode)) : "");
@@ -12,6 +15,18 @@
   }
   var isReadOnly = false;
   var ws = null;
+  var reconnectTimer = null;
+  var session = 0;
+  var pendingCommands = new Map();
+  var nextCommandId = 0;
+  var deviceKey;
+  try { deviceKey = localStorage.getItem("nexlink_device_key"); } catch (e) {}
+  if (!/^[a-f0-9]{32}$/.test(deviceKey)) {
+    deviceKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (b) {
+      return b.toString(16).padStart(2, "0");
+    }).join("");
+    try { localStorage.setItem("nexlink_device_key", deviceKey); } catch (e) {}
+  }
   var activeMode = "screen";
   var dragMode = false;
   var hudCollapsed = false;
@@ -20,6 +35,7 @@
   var pcFrameCount = 0;
   var pcFpsTimer = Date.now();
   var lastFrameTs = 0;
+  var lastRtt = -1, lastPong = 0;
   var currentLatencyText = "-- ms";
   var currentFpsText = "0 fps";
   var immersiveFs = false;
@@ -27,6 +43,7 @@
   var castTimer = null;
   var castSessionSeq = 0;
   var resetGamepadState = function () {};
+  var endDrawing, resetTablet, cancelScreenTouch;
   var manualDisconnected = false;
   var wantsAudio = false;
   var audioCtx = null;
@@ -52,6 +69,17 @@
   var activeVoiceRec = null;
 
   var els = {
+    shell: document.querySelector(".mobile-shell"),
+    frameWait: document.getElementById("frameWait"),
+    mSessionCode: document.getElementById("mSessionCode"),
+    mVersion: document.getElementById("mVersion"),
+    mReplayStatus: document.getElementById("mReplayStatus"),
+    btnMoreModes: document.getElementById("btnMoreModes"),
+    moreModes: document.getElementById("moreModes"),
+    mobileClipNotice: document.getElementById("mobileClipNotice"),
+    mobileClipPreview: document.getElementById("mobileClipPreview"),
+    btnPreviewClip: document.getElementById("btnPreviewClip"),
+    photoOcrStatus: document.getElementById("photoOcrStatus"),
     pinOverlay: document.getElementById("pinOverlay"),
     pinInput: document.getElementById("pinInput"),
     pinPromptText: document.getElementById("pinPromptText"),
@@ -170,90 +198,151 @@
   }
 
   function verifyPinAndConnect(candidatePin) {
+    var attempt = ++session;
+    clearTimeout(reconnectTimer);
     authRejected = false;
+    els.btnPinSubmit.disabled = true;
     fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pin: candidatePin, mode: connectMode })
     })
-      .then(function (r) { return r.json(); })
-      .then(function (res) {
-        if (res.ok) {
+      .then(async function (r) {
+        var res = await r.json();
+        if (attempt !== session) return;
+        els.btnPinSubmit.disabled = false;
+        if (r.ok && res.ok === true) {
           pin = candidatePin;
           isReadOnly = !!res.readOnly;
-          if (!isReadOnly) localStorage.setItem("nexlink_pin", pin);
+          if (!isReadOnly) {
+            try { localStorage.setItem("nexlink_pin", pin); } catch (e) {}
+          }
           els.pinOverlay.style.display = "none";
+          els.pinInput.value = "";
+          applyReadOnlyUi();
+          els.shell.inert = false;
           connectWs();
+        } else if (res.pinRequired || (!candidatePin && r.status === 401 && !res.locked)) {
+          els.pinPromptText.textContent = connectMode.toLowerCase() === "view"
+            ? "Quét lại mã Chỉ xem hoặc nhập PIN Chỉ xem trên máy tính"
+            : "Nhập mã PIN 4–8 số trên màn hình máy tính";
+        } else if (r.status >= 500) {
+          throw new Error("HTTP " + r.status);
         } else {
           authRejected = true;
           els.pinOverlay.style.display = "grid";
           els.pinPromptText.textContent = res.locked
             ? ("⛔ " + (res.error || "Tạm khóa do nhập sai nhiều lần!"))
-            : "Mã PIN không đúng hoặc đã đổi trên Laptop — nhập lại PIN mới!";
+            : "PIN không đúng hoặc đã đổi. Hãy nhập lại.";
         }
       })
       .catch(function () {
+        if (attempt !== session) return;
+        els.btnPinSubmit.disabled = false;
+        els.pinPromptText.textContent = "Không kết nối được. Kiểm tra mạng và NexLink trên máy tính rồi thử lại.";
         els.pinOverlay.style.display = "grid";
       });
   }
 
+  function connectionLost(socket) {
+    if (socket !== ws) return;
+    ws = null;
+    endSessionMedia();
+    lastRtt = -1;
+    currentLatencyText = "-- ms";
+    currentFpsText = "0 fps";
+    frameTimes.length = 0;
+    syncStatText();
+    streamPaused = false;
+    waitForFrame(false);
+    els.mSessionCode.textContent = "";
+    renderReplay(null);
+    clearTimeout(reconnectTimer);
+    els.mWsDot.classList.add("off");
+    if (els.fsWsDot) els.fsWsDot.classList.add("off");
+    if (manualDisconnected || authRejected) {
+      els.mStatusText.textContent = authRejected ? "Cần nhập lại mã PIN" : "Đã ngắt kết nối";
+      return;
+    }
+    els.mStatusText.textContent = "Mất kết nối, đang thử lại...";
+    reconnectTimer = setTimeout(function () {
+      if (!manualDisconnected && !authRejected && !ws) connectWs();
+    }, 1800);
+  }
+
   function connectWs() {
+    clearTimeout(reconnectTimer);
     manualDisconnected = false;
     authRejected = false;
-    if (ws) { try { ws.close(); } catch (e) {} }
+    waitForFrame(true);
     var proto = location.protocol === "https:" ? "wss://" : "ws://";
     var modePart = connectMode ? ("&mode=" + encodeURIComponent(connectMode)) : "";
-    var url = proto + location.host + "/ws?role=mobile&device=" + encodeURIComponent(deviceLabel()) + "&pin=" + encodeURIComponent(pin) + modePart;
-    ws = new WebSocket(url);
+    var url = proto + location.host + "/ws?role=mobile&device=" + encodeURIComponent(deviceLabel()) + "&deviceKey=" + deviceKey + "&pin=" + encodeURIComponent(pin) + modePart;
+    var socket = ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
 
     ws.onopen = function () {
+      if (socket !== ws) return;
+      lastPong = performance.now();
       els.mWsDot.classList.remove("off");
       if (els.fsWsDot) els.fsWsDot.classList.remove("off");
-      els.mStatusText.textContent = isReadOnly ? "👁️ Đang xem Laptop (Chỉ xem)" : "Đã kết nối Laptop";
+      els.mStatusText.textContent = "Đang kết nối…";
       sendWs({ type: "stream_pref", wantsStream: activeMode === "screen" });
+      if (activeMode === "screen") sendWs({ type: "request_keyframe" });
       sendWs({ type: "audio_pref", wantsAudio: wantsAudio });
       updateScreenWakeLock();
       if (!isReadOnly) refreshSharedFiles();
     };
 
-    ws.onclose = function () {
-      els.mWsDot.classList.add("off");
-      if (els.fsWsDot) els.fsWsDot.classList.add("off");
-      if (manualDisconnected || authRejected) {
-        els.mStatusText.textContent = authRejected ? "Cần nhập lại mã PIN" : "Đã ngắt kết nối";
-        return;
-      }
-      els.mStatusText.textContent = "Mất kết nối, đang thử lại...";
-      setTimeout(connectWs, 1800);
-    };
+    ws.onclose = function () { connectionLost(socket); };
 
     ws.onmessage = function (ev) {
+      if (socket !== ws || socket.readyState !== 1 || manualDisconnected || authRejected) return;
       if (typeof ev.data === "string") {
         var msg = JSON.parse(ev.data);
         if (msg.type === "auth_error") {
-          authRejected = true;
-          localStorage.removeItem("nexlink_pin");
-          els.pinOverlay.style.display = "grid";
-          els.pinPromptText.textContent = "PIN sai hoặc đã đổi trên Laptop — nhập PIN mới!";
-          try { ws.close(); } catch (e) {}
+          disconnectSession("PIN sai hoặc đã đổi trên máy tính. Hãy nhập PIN mới.");
+          return;
+        }
+        if (msg.type === "app_exiting") {
+          disconnectSession("NexLink đã thoát trên máy tính. Mở lại ứng dụng rồi quét QR mới.");
           return;
         }
         if (msg.type === "kicked") {
-          disconnectSession(msg.reason || "Đã ngắt kết nối từ Laptop.");
+          disconnectSession(msg.reason || "Máy tính đã ngắt kết nối.");
+          return;
+        }
+        if (msg.type === "command_result") {
+          if (msg.command === "laser_move" && !msg.ok) endDrawing();
+          var pending = pendingCommands.get(msg.requestId);
+          if (!pending || pending.type !== msg.command) {
+            if (msg.ok === false) toast(msg.error || "Máy chủ từ chối lệnh.");
+            return;
+          }
+          pendingCommands.delete(msg.requestId);
+          clearTimeout(pending.timeout);
+          if (msg.ok !== true) toast(msg.error || "Máy chủ từ chối lệnh.");
+          else if (pending.done) pending.done();
           return;
         }
         if (msg.type === "welcome") {
+          var wasReadOnly = isReadOnly;
           isReadOnly = !!msg.readOnly;
+          if (wasReadOnly !== isReadOnly) {
+            waitForFrame(true);
+            sendWs({ type: "request_keyframe" });
+          }
           applyReadOnlyUi();
-          if (msg.status && msg.status.monitors) monitorCount = msg.status.monitors.length;
-          if (msg.status && msg.status.stream) currentMonitor = msg.status.stream.monitorIndex || 0;
+          els.mSessionCode.textContent = msg.sessionCode ? "Phiên " + msg.sessionCode : "";
+          if (wasReadOnly && !isReadOnly) refreshSharedFiles();
+          handleTeleprompterMsg(msg.status?.teleprompter || {});
           syncMobileServerStatus(msg.status);
           if (msg.status && msg.status.studioMode) setStudioModeUi(msg.status.studioMode);
           if (msg.status && msg.status.extended) renderMobileExtended(msg.status.extended);
-          if (msg.tableProfile) applyTableProfileUi(msg.tableProfile, false);
+          if (msg.tableProfile) applyTableProfileUi(msg.tableProfile);
           else applySavedLocalTableProfile();
-          if (typeof msg.clipboard === "string") els.mobileClipText.value = msg.clipboard;
+          if (isReadOnly) return;
+          if (typeof msg.clipboard === "string") syncClipboard(msg.clipboard);
           if (msg.deckButtons) { deckButtons = msg.deckButtons; renderMobileDeck(); }
           if (msg.activeWindow) {
             activeAppProfile = msg.activeWindow.Profile || "Default";
@@ -261,16 +350,7 @@
             renderMobileDeck();
           }
         } else if (msg.type === "power_timer") {
-          if (msg.remainingSeconds > 0) {
-            var mm = Math.floor(msg.remainingSeconds / 60);
-            var ss = msg.remainingSeconds % 60;
-            els.mPowerTimerPill.style.display = "inline-block";
-            els.btnMobileCancelPwr.style.display = "inline-block";
-            els.mPowerTimerPill.textContent = (msg.action || "sleep").toUpperCase() + " " + mm + ":" + (ss < 10 ? "0" + ss : ss);
-          } else {
-            els.mPowerTimerPill.style.display = "none";
-            els.btnMobileCancelPwr.style.display = "none";
-          }
+          renderPowerTimer(msg);
         } else if (msg.type === "deck_updated") {
           deckButtons = msg.buttons || [];
           renderMobileDeck();
@@ -281,8 +361,9 @@
             if (autoDeckMode) renderMobileDeck();
           }
         } else if (msg.type === "pong") {
-          var rtt = Math.round(performance.now() - msg.t);
-          currentLatencyText = rtt + " ms";
+          lastPong = performance.now();
+          lastRtt = Math.max(0, Math.round(lastPong - msg.t));
+          currentLatencyText = (lastRtt < 80 ? "Tốt" : lastRtt < 180 ? "Khá" : "Chậm") + " · " + lastRtt + " ms";
           syncStatText();
         } else if (msg.type === "cursor") {
           cursorNormX = msg.x;
@@ -295,11 +376,12 @@
             applyCanvasTransform();
           }
         } else if (msg.type === "clipboard_update") {
-          els.mobileClipText.value = msg.text || "";
+          syncClipboard(msg.text || "");
         } else if (msg.type === "ocr_result") {
+          if (isReadOnly) return;
           if (msg.text) {
-            els.mobileClipText.value = msg.text;
-            toast("🧠 Đã quét chữ & lưu vào tab Clip!");
+            syncClipboard(msg.text);
+            toast("Đã quét chữ. Xem trong Bộ nhớ tạm.");
           } else {
             toast(msg.error || "Không tìm thấy chữ trên màn hình PC.");
           }
@@ -323,13 +405,16 @@
           handleTeleprompterMsg(msg);
         } else if (msg.type === "studio_mode") {
           setStudioModeUi(msg.mode || "both");
+        } else if (msg.type === "replay_status") {
+          renderReplay(msg);
         } else if (msg.type === "replay_saved") {
-          toast(msg.ok ? ("🎬 Đã lưu 30s: " + msg.name) : ("⚠️ " + (msg.error || "Chưa có buffer.")));
+          toast(msg.ok ? ("🎬 Đã lưu video " + msg.name) : ("⚠️ " + (msg.error || "Chưa có hình để lưu.")));
         }
         return;
       }
 
       var buf = new Uint8Array(ev.data);
+      if (streamPaused && (buf[0] === 0x01 || buf[0] === 0x04)) return;
       if (buf.length > 9 && buf[0] === 0x01) {
         renderLaptopFrame(buf.subarray(9));
       } else if (buf.length > 13 && buf[0] === 0x04) {
@@ -341,9 +426,65 @@
   }
 
   function sendWs(obj) {
-    if (ws && ws.readyState === 1) {
+    if (!ws || ws.readyState !== 1 || authRejected || manualDisconnected) return false;
+    if (isReadOnly && !["stream_pref", "audio_pref", "ping", "request_keyframe"].includes(obj.type)) return false;
+    try {
       ws.send(JSON.stringify(obj));
+      return true;
+    } catch (err) { return false; }
+  }
+
+  function sendAction(obj) {
+    if (sendWs(obj)) return true;
+    toast(isReadOnly ? "Phiên này chỉ có quyền xem." : "Mất kết nối, chưa gửi lệnh.");
+    return false;
+  }
+
+  function sendCommand(obj, done) {
+    obj.requestId = String(++nextCommandId);
+    var timeout = setTimeout(function () {
+      pendingCommands.delete(obj.requestId);
+      toast("Máy tính chưa xác nhận. Kiểm tra trước khi gửi lại.");
+    }, 15000);
+    pendingCommands.set(obj.requestId, { type: obj.type, done: done, timeout: timeout });
+    if (!sendAction(obj)) {
+      clearTimeout(timeout);
+      pendingCommands.delete(obj.requestId);
     }
+  }
+
+  function renderPowerTimer(msg) {
+    if (msg.remainingSeconds > 0) {
+      var mm = Math.floor(msg.remainingSeconds / 60);
+      var ss = msg.remainingSeconds % 60;
+      els.mPowerTimerPill.style.display = "inline-block";
+      els.btnMobileCancelPwr.style.display = "inline-block";
+      els.mPowerTimerPill.textContent = (msg.action || "sleep").toUpperCase() + " " + mm + ":" + (ss < 10 ? "0" + ss : ss);
+    } else {
+      els.mPowerTimerPill.style.display = "none";
+      els.btnMobileCancelPwr.style.display = "none";
+    }
+  }
+
+  function releaseControls() {
+    endDrawing();
+    cancelScreenTouch();
+    if (activeMode === "gamepad") resetGamepadState();
+  }
+
+  function endSessionMedia() {
+    releaseControls();
+    stopCast();
+    stopTeleprompterUi();
+    if (activeVoiceRec) {
+      try { activeVoiceRec.abort(); } catch (e) {}
+      activeVoiceRec = null;
+      els.btnVoiceCmd.classList.remove("active");
+      els.btnVoiceCmd.textContent = "🎙️ Nói";
+    }
+    if (pendingCommands.size) toast("Mất kết nối trước khi Laptop xác nhận lệnh.");
+    pendingCommands.forEach(function (p) { clearTimeout(p.timeout); });
+    pendingCommands.clear();
   }
 
   function syncStatText() {
@@ -386,7 +527,20 @@
 
   setInterval(function () {
     if (ws && ws.readyState === 1) {
-      sendWs({ type: "ping", t: performance.now() });
+      var now = performance.now();
+      if (!document.hidden && now - lastPong > 12000) {
+        var stalled = ws;
+        stalled.close();
+        // A half-open connection can stall the close handshake as well.
+        connectionLost(stalled);
+        return;
+      }
+      if (now - lastPong > 6500) {
+        lastRtt = -1;
+        currentLatencyText = "Chờ mạng…";
+        syncStatText();
+      }
+      sendWs({ type: "ping", t: now, rttMs: lastRtt, displayFps: frameTimes.filter(t => t > Date.now() - 1000).length });
     }
   }, 2000);
 
@@ -406,6 +560,22 @@
   var decodingFrame = false;
   var pendingFullBytes = null;
   var pendingTiles = [];
+  var frameGeneration = 0;
+  var streamPaused = false;
+
+  function waitForFrame(clear) {
+    frameGeneration++;
+    decodingFrame = false;
+    pendingFullBytes = null;
+    pendingTiles = [];
+    els.frameWait.querySelector("span").textContent = streamPaused
+      ? "Đã tạm dừng. Chọn “Tiếp tục chiếu” trên máy tính."
+      : "Đang chờ hình mới";
+    els.frameWait.hidden = false;
+    els.remoteCursor.style.display = "none";
+    hasCursorPos = false;
+    if (clear) els.pcCanvas.width = els.pcCanvas.width;
+  }
 
   function drawDecodedBitmap(bmp, dx, dy, dw, dh, fullW, fullH) {
     var c = els.pcCanvas;
@@ -424,6 +594,7 @@
       pcCtx.drawImage(bmp, dx, dy, dw, dh);
     } else {
       pcCtx.drawImage(bmp, 0, 0);
+      els.frameWait.hidden = true;
     }
     if (bmp.close) { try { bmp.close(); } catch (e) {} }
     if (dimChanged || !c.style.width) fitCanvasToWrap();
@@ -449,29 +620,23 @@
   }
 
   function pumpDecodeQueue() {
-    if (decodingFrame) return;
-    if (pendingFullBytes) {
-      var bytes = pendingFullBytes;
-      pendingFullBytes = null;
-      decodingFrame = true;
-      var blob = new Blob([bytes], { type: "image/jpeg" });
-      decodeBlobAsync(blob, function (bmp) {
-        decodingFrame = false;
-        if (bmp) drawDecodedBitmap(bmp, 0, 0, 0, 0, 0, 0);
-        pumpDecodeQueue();
-      });
-      return;
-    }
-    if (pendingTiles.length > 0) {
-      var t = pendingTiles.shift();
-      decodingFrame = true;
-      var tBlob = new Blob([t.bytes], { type: "image/jpeg" });
-      decodeBlobAsync(tBlob, function (bmp) {
-        decodingFrame = false;
-        if (bmp) drawDecodedBitmap(bmp, t.tx, t.ty, t.tw, t.th, t.fullW, t.fullH);
-        pumpDecodeQueue();
-      });
-    }
+    if (decodingFrame || (!pendingFullBytes && !pendingTiles.length)) return;
+    var generation = frameGeneration;
+    var tile = pendingFullBytes ? null : pendingTiles.shift();
+    var blob = new Blob([tile ? tile.bytes : pendingFullBytes], { type: "image/jpeg" });
+    pendingFullBytes = null;
+    decodingFrame = true;
+    decodeBlobAsync(blob, function (bmp) {
+      if (generation !== frameGeneration) {
+        if (bmp && bmp.close) bmp.close();
+        return;
+      }
+      decodingFrame = false;
+      if (!bmp) requestFreshFrame();
+      else if (!tile) drawDecodedBitmap(bmp);
+      else drawDecodedBitmap(bmp, tile.tx, tile.ty, tile.tw, tile.th, tile.fullW, tile.fullH);
+      pumpDecodeQueue();
+    });
   }
 
   function renderLaptopFrame(jpegBytes) {
@@ -480,8 +645,16 @@
     pumpDecodeQueue();
   }
 
-  var lastTileKeyframeReqAt = 0;
+  var lastTileKeyframeReqAt = -Infinity;
+  function requestFreshFrame() {
+    var now = performance.now();
+    if (now - lastTileKeyframeReqAt > 300) {
+      lastTileKeyframeReqAt = now;
+      sendWs({ type: "request_keyframe" });
+    }
+  }
   function renderLaptopTile(pkt) {
+    if (!els.frameWait.hidden) return requestFreshFrame();
     var fullW = pkt[1] | (pkt[2] << 8);
     var fullH = pkt[3] | (pkt[4] << 8);
     var tx = pkt[5] | (pkt[6] << 8);
@@ -490,11 +663,7 @@
     var th = pkt[11] | (pkt[12] << 8);
     if (pendingTiles.length >= 4) {
       pendingTiles.shift();
-      var now = performance.now();
-      if (now - lastTileKeyframeReqAt > 300) {
-        lastTileKeyframeReqAt = now;
-        sendWs({ type: "request_keyframe" });
-      }
+      requestFreshFrame();
     }
     pendingTiles.push({ fullW: fullW, fullH: fullH, tx: tx, ty: ty, tw: tw, th: th, bytes: pkt.subarray(13) });
     pumpDecodeQueue();
@@ -537,7 +706,6 @@
     }, 2200);
   }
 
-  // Touch-to-Mouse + Pinch-to-Zoom + Smooth Trackpad + 1-Finger & Edge Wheel Scroll
   (function setupScreenTouch() {
     var lastTap = 0;
     var pressTimer = null;
@@ -700,7 +868,6 @@
         var mult = 2.25;
         deltaAccX += dx * mult;
         deltaAccY += dy * mult;
-        // Optimistic 60fps local pointer movement for zero-jitter feel
         if (els.pcCanvas.width > 0) {
           cursorNormX = Math.max(0, Math.min(1, cursorNormX + (dx * mult) / els.pcCanvas.width));
           cursorNormY = Math.max(0, Math.min(1, cursorNormY + (dy * mult) / els.pcCanvas.height));
@@ -765,8 +932,8 @@
       lastTap = (now - lastTap < 270) ? 0 : now;
     }, { passive: false });
 
-    els.pcCanvas.addEventListener("touchcancel", function (e) {
-      e.preventDefault();
+    cancelScreenTouch = function (e) {
+      if (e) e.preventDefault();
       clearTimeout(pressTimer);
       releaseDragIfHeld();
       if (deltaRaf) {
@@ -775,17 +942,17 @@
       twoFingerMidY = null;
       twoFingerMidX = null;
       isPinching = false;
-      if (e.touches && e.touches.length === 1) {
+      if (e && e.touches && e.touches.length === 1) {
         prevX = e.touches[0].clientX;
         prevY = e.touches[0].clientY;
       }
-      if (!e.touches || e.touches.length === 0) {
+      if (!e || !e.touches || e.touches.length === 0) {
         multiTouchGesture = false;
         didScrollWheel = false;
       }
-    }, { passive: false });
+    };
+    els.pcCanvas.addEventListener("touchcancel", cancelScreenTouch, { passive: false });
 
-    // Dedicated right-edge touch scroll bar (works in 1x/Zoom/Fullscreen with 1 thumb)
     if (els.edgeScrollStrip) {
       var stripLastY = null;
       var stripAcc = 0;
@@ -819,7 +986,6 @@
     }
   })();
 
-  // Precision Trackpad
   (function setupTrackpad() {
     var lastX = null;
     var lastY = null;
@@ -902,40 +1068,66 @@
     });
   })();
 
-  // Phone -> Laptop Mirror / Camera Streamer
-  function checkHttpsWarning() {
-    var secure = location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1";
-    els.httpsWarnBox.style.display = secure ? "none" : "block";
+  var cameraPermission;
+  function checkCastSupport(error) {
+    var media = window.isSecureContext && navigator.mediaDevices;
+    var denied = cameraPermission?.state === "denied";
+    els.btnCastScreen.disabled = !media || !media.getDisplayMedia;
+    els.btnCastCamFront.disabled = els.btnCastCamBack.disabled = !media || !media.getUserMedia || denied;
+    var message = "";
+    if (!window.isSecureContext) message = "Camera và chia sẻ màn hình cần HTTPS. Bật HTTPS LAN trên máy tính rồi quét lại mã QR.";
+    else if (denied) message = "Quyền camera đang bị chặn. Hãy cho phép dùng camera trong cài đặt trang web rồi thử lại.";
+    else if (error?.name === "NotAllowedError") message = "Chưa được cấp quyền. Hãy cho phép truy cập trong cài đặt trang web rồi thử lại.";
+    else if (error?.name === "NotFoundError") message = "Không tìm thấy camera. Kiểm tra thiết bị hoặc thử camera khác.";
+    else if (error) message = "Không mở được luồng. " + error.message;
+    else if (els.btnCastCamFront.disabled) message = "Trình duyệt không hỗ trợ camera. Hãy thử bằng trình duyệt khác.";
+    else if (els.btnCastScreen.disabled) message = "Trình duyệt không hỗ trợ chia sẻ màn hình. Bạn vẫn có thể dùng camera.";
+    els.httpsWarnBox.textContent = message;
+    els.httpsWarnBox.hidden = !message;
+  }
+
+  function checkCameraPermission() {
+    checkCastSupport();
+    if (!cameraPermission && !els.btnCastCamBack.disabled && navigator.permissions?.query) {
+      navigator.permissions.query({ name: "camera" }).then(function (permission) {
+        cameraPermission = permission;
+        permission.onchange = function () { checkCastSupport(); };
+        checkCastSupport();
+      }).catch(function () {}); // Some browsers only report permission when capture starts.
+    }
   }
 
   function startCast(mode) {
+    if (!ws || ws.readyState !== 1 || isReadOnly || authRejected || manualDisconnected) {
+      return toast("Cần kết nối có quyền điều khiển để truyền hình.");
+    }
     stopCast();
     var mySeq = ++castSessionSeq;
-    if (!navigator.mediaDevices) {
-      toast("Trình duyệt chặn media trên HTTP thường. Hãy bật HTTPS LAN trên Laptop!");
-      checkHttpsWarning();
-      return;
-    }
+    checkCastSupport();
+    if (mode === "screen" ? els.btnCastScreen.disabled : els.btnCastCamFront.disabled) return;
 
     var promise = mode === "screen"
-      ? (navigator.mediaDevices.getDisplayMedia ? navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 24 }, audio: false }) : Promise.reject(new Error("Thiết bị không hỗ trợ chia sẻ màn hình web")))
+      ? navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 24 }, audio: false })
       : navigator.mediaDevices.getUserMedia({ video: { facingMode: mode === "front" ? "user" : "environment", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
 
     promise.then(function (stream) {
-      if (mySeq !== castSessionSeq) {
+      if (mySeq !== castSessionSeq || !ws || ws.readyState !== 1 || isReadOnly) {
         if (stream && stream.getTracks) stream.getTracks().forEach(function (t) { t.stop(); });
         return;
       }
       castStream = stream;
       els.castVideo.srcObject = stream;
       els.btnCastStop.style.display = "inline-block";
-      els.castStatusText.textContent = "Đang truyền trực tiếp lên Laptop...";
-      sendWs({ type: "phone_mirror_meta", active: true, source: mode });
+      els.castStatusText.textContent = "Đang kết nối…";
+      if (!sendAction({ type: "phone_mirror_meta", active: true, source: mode })) return stopCast();
 
       var c = els.castCanvas;
       var ctx = c.getContext("2d");
+      function canSendFrame() {
+        return mySeq === castSessionSeq && castStream && ws && ws.readyState === 1 && (ws.bufferedAmount || 0) <= 1024 * 1024;
+      }
       castTimer = setInterval(function () {
-        if (mySeq !== castSessionSeq || !castStream || !ws || ws.readyState !== 1 || !els.castVideo.videoWidth) return;
+        if (!canSendFrame() || !els.castVideo.videoWidth) return;
         var vw = els.castVideo.videoWidth;
         var vh = els.castVideo.videoHeight;
         var maxW = 960;
@@ -944,9 +1136,9 @@
         if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
         ctx.drawImage(els.castVideo, 0, 0, w, h);
         c.toBlob(function (blob) {
-          if (mySeq !== castSessionSeq || !castStream || !blob || !ws || ws.readyState !== 1) return;
+          if (!blob || !canSendFrame()) return;
           blob.arrayBuffer().then(function (arrBuf) {
-            if (mySeq !== castSessionSeq || !castStream || !ws || ws.readyState !== 1) return;
+            if (!canSendFrame()) return;
             var jpg = new Uint8Array(arrBuf);
             var pkt = new Uint8Array(9 + jpg.length);
             pkt[0] = 0x02;
@@ -954,7 +1146,8 @@
             pkt[3] = h & 0xff; pkt[4] = (h >> 8) & 0xff;
             pkt.set(jpg, 9);
             ws.send(pkt);
-          });
+            els.castStatusText.textContent = "Đang chiếu lên máy tính";
+          }).catch(function () { if (mySeq === castSessionSeq) stopCast(); });
         }, "image/jpeg", 0.65);
       }, 66);
 
@@ -966,7 +1159,8 @@
       }
     }).catch(function (err) {
       if (mySeq === castSessionSeq) {
-        toast("Không mở được luồng: " + (err && err.message ? err.message : err));
+        stopCast();
+        checkCastSupport(err);
       }
     });
   }
@@ -975,38 +1169,45 @@
     castSessionSeq++;
     if (castTimer) { clearInterval(castTimer); castTimer = null; }
     if (castStream) {
+      sendWs({ type: "phone_mirror_meta", active: false });
       castStream.getTracks().forEach(function (t) { t.stop(); });
       castStream = null;
     }
     els.castVideo.srcObject = null;
     els.btnCastStop.style.display = "none";
-    els.castStatusText.textContent = "Đã dừng phát luồng.";
-    sendWs({ type: "phone_mirror_meta", active: false });
+    els.castStatusText.textContent = "Đã dừng chiếu.";
   }
 
   function refreshSharedFiles() {
+    if (isReadOnly) return;
+    var socket = ws;
     fetch("/api/files?pin=" + encodeURIComponent(pin))
-      .then(function (r) { return r.json(); })
-      .then(function (data) {
-        var list = data.shared || [];
+      .then(async function (r) {
+        var data = await r.json();
+        if (socket !== ws || isReadOnly) return;
+        if (!r.ok || data.ok === false || !Array.isArray(data.shared)) throw new Error(data.error || "HTTP " + r.status);
+        var list = data.shared;
         if (!list.length) {
-          els.mobileSharedList.innerHTML = '<div class="upload-status">Chưa có file nào được chia sẻ từ Laptop.</div>';
+          els.mobileSharedList.innerHTML = '<div class="upload-status">Chưa có tệp chia sẻ.</div>';
           return;
         }
         els.mobileSharedList.innerHTML = "";
         list.forEach(function (f) {
           var row = document.createElement("div");
           row.className = "m-file-row";
-          row.innerHTML = "<span>" + f.Name + "</span>" +
-            "<a class='m-btn m-btn-glass' href='/api/files/download?bucket=shared&name=" + encodeURIComponent(f.Name) + "&pin=" + encodeURIComponent(pin) + "'>Tải về</a>";
+          row.innerHTML = "<span></span><a class='m-btn m-btn-glass'>Tải về</a>";
+          row.querySelector("span").textContent = f.Name;
+          row.querySelector("a").href = "/api/files/download?bucket=shared&name=" + encodeURIComponent(f.Name) + "&pin=" + encodeURIComponent(pin);
           els.mobileSharedList.appendChild(row);
         });
+      }).catch(function (err) {
+        if (socket === ws && !isReadOnly) els.mobileSharedList.textContent = "Không tải được danh sách file. " + err.message;
       });
   }
 
   var screenWakeLock = null;
   function updateScreenWakeLock() {
-    var shouldHold = !manualDisconnected && (activeMode === "screen" || activeMode === "cast");
+    var shouldHold = !manualDisconnected && (activeMode === "screen" || activeMode === "cast" || (activeMode === "tablet" && !document.getElementById("presentTools").hidden));
     if (!shouldHold) {
       if (screenWakeLock && screenWakeLock.release) {
         try { screenWakeLock.release().catch(function () {}); } catch (e) {}
@@ -1024,42 +1225,147 @@
     }
   }
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") updateScreenWakeLock();
+    if (document.visibilityState === "visible") {
+      lastPong = performance.now();
+      updateScreenWakeLock();
+    }
+    else releaseControls();
   });
+  window.addEventListener("pagehide", endSessionMedia);
+  window.addEventListener("blur", releaseControls);
 
   function disconnectSession(reason) {
+    session++;
+    clearTimeout(reconnectTimer);
+    endSessionMedia();
     manualDisconnected = true;
+    els.shell.inert = true;
+    clearPrivateData();
+    waitForFrame(true);
+    if (immersiveFs) setImmersiveFullscreen(false);
+    els.mSessionCode.textContent = els.mVersion.textContent = "";
+    if (activeMode !== "screen") document.querySelector('[data-mode="screen"]').click();
     updateScreenWakeLock();
-    stopCast();
+    els.mWsDot.classList.add("off");
+    if (els.fsWsDot) els.fsWsDot.classList.add("off");
+    els.mStatusText.textContent = "Đã ngắt kết nối";
     if (ws) { try { ws.close(); } catch (e) {} ws = null; }
-    localStorage.removeItem("nexlink_pin");
+    try { localStorage.removeItem("nexlink_pin"); } catch (e) {}
     pin = "";
     els.pinInput.value = "";
-    els.pinPromptText.textContent = reason || "Đã ngắt kết nối. Nhập PIN để kết nối lại hoặc quét mã QR trên Laptop khác.";
+    els.pinPromptText.textContent = reason || "Đã ngắt kết nối. Nhập PIN hoặc quét lại QR.";
     els.pinOverlay.style.display = "grid";
   }
 
   els.btnMobileDisconnect.onclick = function () {
-    disconnectSession("Đã thoát phiên kết nối. Nhập PIN mới hoặc quét QR máy khác.");
+    disconnectSession("Đã ngắt kết nối. Nhập PIN hoặc quét lại QR.");
   };
 
-  // UI Event Wiring
-  els.btnPinSubmit.onclick = function () { verifyPinAndConnect(els.pinInput.value.trim()); };
+  document.getElementById("pinForm").onsubmit = function (event) {
+    event.preventDefault();
+    var value = els.pinInput.value.trim();
+    if (!/^\d{4,8}$/.test(value)) {
+      els.pinPromptText.textContent = "Hãy nhập từ 4 đến 8 chữ số.";
+      return;
+    }
+    verifyPinAndConnect(value);
+  };
 
-  document.querySelectorAll(".dock-btn").forEach(function (btn) {
+  function toggleMore(open) {
+    els.btnMoreModes.setAttribute("aria-expanded", String(open));
+    els.moreModes.hidden = !open;
+  }
+  els.btnMoreModes.onclick = function () { toggleMore(els.moreModes.hidden); };
+
+  var dockDialog = document.getElementById("dockDialog");
+  (function setupDock() {
+    var buttons = Array.from(els.bottomDock.querySelectorAll("[data-mode]"));
+    var defaults = buttons.map(b => b.dataset.mode);
+    var order = defaults.slice();
+    var edit = document.getElementById("editDock");
+    var slots = defaults.slice(0, 4).map(function (_, index) {
+      var label = document.createElement("label");
+      label.textContent = String(index + 1);
+      var select = document.createElement("select");
+      buttons.forEach(b => select.add(new Option(b.textContent.trim(), b.dataset.mode)));
+      label.appendChild(select);
+      document.getElementById("dockSlots").appendChild(label);
+      select.onchange = function () {
+        var other = draft.indexOf(select.value);
+        draft[other] = draft[index];
+        draft[index] = select.value;
+        showDraft();
+      };
+      return select;
+    });
+    var draft;
+    function showDraft() { slots.forEach((slot, i) => slot.value = draft[i]); }
+    function placeButtons() {
+      order.forEach(function (mode, index) {
+        var button = buttons[defaults.indexOf(mode)];
+        if (index < slots.length) els.bottomDock.insertBefore(button, els.btnMoreModes);
+        else els.moreModes.insertBefore(button, edit);
+      });
+      els.btnMoreModes.classList.toggle("active", order.indexOf(activeMode) >= slots.length);
+    }
+    try {
+      var saved = JSON.parse(localStorage.getItem("nexlink_dock"));
+      if (Array.isArray(saved) && saved.length === defaults.length && defaults.every(mode => saved.includes(mode))) {
+        order = saved;
+        placeButtons();
+      }
+    } catch (e) {}
+    edit.onclick = function () {
+      toggleMore(false);
+      els.btnMoreModes.focus();
+      draft = order.slice();
+      showDraft();
+      dockDialog.showModal();
+    };
+    document.getElementById("cancelDock").onclick = () => dockDialog.close();
+    document.getElementById("resetDock").onclick = function () { draft = defaults.slice(); showDraft(); };
+    document.getElementById("saveDock").onclick = function () {
+      order = draft;
+      placeButtons();
+      dockDialog.close();
+      try { localStorage.setItem("nexlink_dock", JSON.stringify(order)); }
+      catch (e) { toast("Trình duyệt chặn lưu. Bố cục chỉ áp dụng cho lần mở này."); }
+    };
+  })();
+
+  document.addEventListener("click", function (event) {
+    if (!els.bottomDock.contains(event.target)) toggleMore(false);
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !els.moreModes.hidden) {
+      toggleMore(false);
+      els.btnMoreModes.focus();
+    }
+  });
+  document.querySelectorAll("[data-mode]").forEach(function (btn) {
     btn.onclick = function () {
       var nextMode = btn.getAttribute("data-mode");
-      if (activeMode === "gamepad" && nextMode !== "gamepad") {
-        resetGamepadState();
+      if (isReadOnly && nextMode !== "screen") return;
+      if (nextMode !== activeMode) {
+        releaseControls();
+        if (nextMode === "screen") waitForFrame(true);
       }
       activeMode = nextMode;
-      document.querySelectorAll(".dock-btn").forEach(function (b) { b.classList.remove("active"); });
+      var extra = els.moreModes.contains(btn);
+      if (extra) els.btnMoreModes.focus();
+      toggleMore(false);
+      els.btnMoreModes.classList.toggle("active", extra);
+      document.querySelectorAll("[data-mode]").forEach(function (b) {
+        b.classList.remove("active");
+        b.removeAttribute("aria-current");
+      });
       document.querySelectorAll(".mode-view").forEach(function (v) { v.classList.remove("active"); });
       btn.classList.add("active");
+      btn.setAttribute("aria-current", "true");
       document.getElementById("view-" + activeMode).classList.add("active");
       sendWs({ type: "stream_pref", wantsStream: activeMode === "screen" });
       updateScreenWakeLock();
-      if (activeMode === "cast") checkHttpsWarning();
+      if (activeMode === "cast") checkCameraPermission();
       if (activeMode === "files") refreshSharedFiles();
     };
   });
@@ -1166,9 +1472,7 @@
   };
   els.btnRightClickQuick.onclick = function () { sendWs({ type: "mouse_btn", button: "right", action: "click" }); };
   els.btnSwitchMonitor.onclick = function () {
-    currentMonitor = (currentMonitor + 1) % Math.max(1, monitorCount);
-    sendWs({ type: "stream_pref", monitorIndex: currentMonitor });
-    toast("Đã chuyển sang màn hình #" + (currentMonitor + 1));
+    sendAction({ type: "stream_pref", monitorIndex: (currentMonitor + 1) % Math.max(1, monitorCount) });
   };
   els.btnMobileFullscreen.onclick = function () {
     setImmersiveFullscreen(!immersiveFs);
@@ -1198,10 +1502,7 @@
     toast(followCursor ? "🎯 Tự phóng to & bám theo chuột Laptop!" : "Đã tắt bám theo chuột");
   };
   els.btnFocusWindow.onclick = function () {
-    focusWindow = !focusWindow;
-    els.btnFocusWindow.classList.toggle("active", focusWindow);
-    sendWs({ type: "stream_pref", focusWindow: focusWindow });
-    toast(focusWindow ? "🪟 Chỉ chiếu cửa sổ đang mở trên PC!" : "🖥️ Chiếu toàn màn hình PC");
+    sendAction({ type: "stream_pref", focusWindow: !focusWindow });
   };
   els.btnOnScreenTrackpad.onclick = function () {
     onScreenTrackpad = !onScreenTrackpad;
@@ -1228,28 +1529,23 @@
     };
   }
 
-  els.btnSendText.onclick = function () {
-    if (!els.remoteTextInput.value) return;
-    sendWs({ type: "key_text", text: els.remoteTextInput.value });
-    els.remoteTextInput.value = "";
-  };
-  els.btnTpSendText.onclick = function () {
-    if (!els.tpTextInput.value) return;
-    sendWs({ type: "key_text", text: els.tpTextInput.value });
-    els.tpTextInput.value = "";
-  };
+  function sendText(input) {
+    var value = input.value;
+    if (!value) return;
+    sendCommand({ type: "key_text", text: value }, function () {
+      if (input.value === value) input.value = "";
+    });
+  }
+  els.btnSendText.onclick = function () { sendText(els.remoteTextInput); };
+  els.btnTpSendText.onclick = function () { sendText(els.tpTextInput); };
   els.btnTpLeft.onclick = function () { sendWs({ type: "mouse_btn", button: "left", action: "click" }); };
   els.btnTpRight.onclick = function () { sendWs({ type: "mouse_btn", button: "right", action: "click" }); };
 
   document.querySelectorAll("[data-combo]").forEach(function (b) {
-    b.onclick = function () { sendWs({ type: "key_combo", combo: b.getAttribute("data-combo") }); };
-  });
-  document.querySelectorAll("[data-macro]").forEach(function (b) {
-    b.onclick = function () {
-      sendWs({ type: "macro", action: b.getAttribute("data-macro") });
-      if (navigator.vibrate) navigator.vibrate(15);
-      toast("Đã thực thi!");
-    };
+      b.onclick = function () {
+        if (activeMode === "tablet") endDrawing();
+        sendAction({ type: "key_combo", combo: b.getAttribute("data-combo") });
+      };
   });
 
   function setStudioModeUi(mode) {
@@ -1262,23 +1558,21 @@
     Array.prototype.forEach.call(els.studioModeBtns, function (btn) {
       btn.onclick = function () {
         var mode = btn.getAttribute("data-studio-mode") || "both";
-        setStudioModeUi(mode);
-        sendWs({ type: "studio_mode", mode: mode });
-        fetch("/api/studio/mode?pin=" + encodeURIComponent(pin), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: mode })
-        });
-        toast("🎬 Góc quay Stage: " + (mode === "screen" ? "Chỉ màn hình" : (mode === "cam" ? "Chỉ camera" : "Cả hai")));
+        sendAction({ type: "studio_mode", mode: mode });
       };
     });
   }
-  if (els.btnMobileReplay30s) {
-    els.btnMobileReplay30s.onclick = function () {
-      sendWs({ type: "save_replay" });
-      toast("⏪ Đang lưu 30 giây vừa rồi...");
-    };
+  function renderReplay(replay) {
+    var available = replay && replay.enabled && !replay.privacyPaused && replay.bufferedFrames > 0;
+    var label = !replay ? "Đang kiểm tra" : replay.privacyPaused ? "Riêng tư" :
+      !replay.enabled ? "Đã tắt" : !available ? "Đang tích lũy" :
+      "Có thể lưu " + (replay.bufferedSeconds > 0 ? replay.bufferedSeconds + " giây" : "dưới 1 giây");
+    els.mReplayStatus.textContent = "Replay · " + label;
+    els.btnMobileReplay30s.disabled = !available || isReadOnly;
   }
+  els.btnMobileReplay30s.onclick = function () {
+    if (sendAction({ type: "save_replay" })) toast("Đang chờ máy tính lưu video…");
+  };
 
   els.btnCastScreen.onclick = function () { startCast("screen"); };
   els.btnCastCamBack.onclick = function () { startCast("back"); };
@@ -1410,7 +1704,7 @@
     return step();
   }
 
-  function mobileUploadChunked(f, onProgress) {
+  function mobileUploadChunked(f, onProgress, signal) {
     var CHUNK = 1048576;
     var resumeKey = makeMobileResumeKey(f);
     var savedId = "";
@@ -1425,6 +1719,7 @@
     var pq = "&pin=" + encodeURIComponent(pin);
 
     return fetch("/api/files/upload/init?pin=" + encodeURIComponent(pin), {
+      signal: signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bucket: "received", id: savedId, token: savedTok, name: f.name, totalSize: total })
@@ -1449,11 +1744,13 @@
       var retries = 0;
       var MAX_RETRIES = 3;
       function nextChunk() {
+        if (signal.aborted) throw signal.reason;
         if (onProgress) onProgress(offset, total);
         if (offset >= total) return Promise.resolve();
         var curOffset = offset;
         var slice = f.slice(curOffset, Math.min(total, curOffset + CHUNK));
         return fetch("/api/files/upload/chunk?bucket=received&id=" + encodeURIComponent(id) + "&offset=" + curOffset + pq, {
+          signal: signal,
           method: "POST",
           headers: { "X-Upload-Token": tok },
           body: slice
@@ -1477,7 +1774,7 @@
             throw e;
           });
         }).catch(function (err) {
-          if (err && err.fatal) throw err;
+          if (signal.aborted || (err && err.fatal)) throw err;
           return { retryNet: true, err: err };
         }).then(function (stepRes) {
           if (stepRes.retry) return nextChunk();
@@ -1485,6 +1782,7 @@
             if (retries >= MAX_RETRIES) throw (stepRes.err || new Error("Mất kết nối khi gửi tệp"));
             retries++;
             return fetch("/api/files/upload/status?bucket=received&id=" + encodeURIComponent(id) + pq, {
+              signal: signal,
               headers: { "X-Upload-Token": tok }
             })
               .then(function (sr) { return sr.json(); })
@@ -1505,7 +1803,9 @@
       }).then(function (sha256) {
         var compAttempt = 0;
         function sendComplete() {
+          if (signal.aborted) throw signal.reason;
           return fetch("/api/files/upload/complete?pin=" + encodeURIComponent(pin), {
+            signal: signal,
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Upload-Token": tok },
             body: JSON.stringify({ bucket: "received", id: id, token: tok, sha256: sha256 })
@@ -1521,7 +1821,7 @@
               return res;
             });
           }).catch(function (err) {
-            if ((!err || !err.fatal) && compAttempt < 2) {
+            if (!signal.aborted && (!err || !err.fatal) && compAttempt < 2) {
               compAttempt++;
               return new Promise(function (resolve) { setTimeout(resolve, 1000); }).then(sendComplete);
             }
@@ -1533,55 +1833,76 @@
     });
   }
 
+  var enqueue = window.TransferQueue.create(els.uploadStatus, mobileUploadChunked);
   els.mobileUploadInput.onchange = function () {
-    var files = els.mobileUploadInput.files;
-    if (!files || !files.length) return;
-    var list = Array.prototype.slice.call(files);
-    var seq = Promise.resolve();
-    var okCount = 0;
-    list.forEach(function (f, idx) {
-      seq = seq.then(function () {
-        els.uploadStatus.textContent = "⏳ Đang gửi " + f.name + " (0%)...";
-        return mobileUploadChunked(f, function (sent, total) {
-          var pct = total > 0 ? Math.round((sent / total) * 100) : 100;
-          els.uploadStatus.textContent = "⏳ [" + (idx + 1) + "/" + list.length + "] " + f.name + ": " + pct + "%";
-        }).then(function (res) {
-          okCount++;
-          els.uploadStatus.textContent = "✅ Đã gửi " + okCount + "/" + list.length + ": " + (res.name || f.name);
-          if (okCount === list.length) toast("Gửi file hoàn tất!");
-        }).catch(function (err) {
-          els.uploadStatus.textContent = "❌ Thất bại (" + f.name + "): " + (err && err.message ? err.message : err);
-          toast("❌ Gửi file lỗi — chọn lại đúng file để gửi tiếp phần còn lại!");
-        });
-      });
-    });
+    if (!isReadOnly && !manualDisconnected) enqueue(this.files);
+    this.value = "";
+  };
+
+  var syncedClip = "";
+  function previewClip(show) {
+    els.mobileClipPreview.hidden = !show;
+    els.btnPreviewClip.textContent = show ? "Ẩn" : "Xem";
+    els.btnPreviewClip.setAttribute("aria-expanded", String(show));
+  }
+  function replaceClip(text) {
+    els.mobileClipText.value = text;
+    syncedClip = els.mobileClipText.value;
+    els.mobileClipPreview.textContent = "";
+    els.mobileClipNotice.hidden = true;
+    previewClip(false);
+  }
+  function syncClipboard(text) {
+    if (isReadOnly || manualDisconnected) return;
+    text = text.replace(/\r\n?/g, "\n");
+    if (els.mobileClipText.value === syncedClip || els.mobileClipText.value === text) {
+      replaceClip(text);
+    } else {
+      els.mobileClipPreview.textContent = text;
+      els.mobileClipNotice.hidden = text === syncedClip;
+    }
+  }
+  els.btnPreviewClip.onclick = function () { previewClip(els.mobileClipPreview.hidden); };
+  document.getElementById("btnReplaceClip").onclick = function () {
+    replaceClip(els.mobileClipPreview.textContent);
+    els.mobileClipText.focus();
   };
 
   els.btnMobilePushClip.onclick = function () {
-    sendWs({ type: "clipboard_push", text: els.mobileClipText.value });
-    toast("Đã gửi Clipboard lên Laptop!");
+    sendCommand({ type: "clipboard_push", text: els.mobileClipText.value }, function () {
+      toast("Đã gửi bộ nhớ tạm lên máy tính!");
+    });
   };
   els.btnMobileCopyClip.onclick = function () {
-    var txt = els.mobileClipText.value || "";
+    copyText(els.mobileClipText.value);
+  };
+  function copyText(txt) {
+    if (!txt) return toast("Chưa có nội dung để sao chép.");
     if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-      toast("Trình duyệt không hỗ trợ copy tự động — hãy bôi đen và copy thủ công!");
+      toast("Hãy chọn và sao chép văn bản thủ công.");
       return;
     }
     navigator.clipboard.writeText(txt).then(function () {
-      toast("Đã copy vào điện thoại!");
+      toast("Đã sao chép.");
     }).catch(function () {
-      toast("Không thể truy cập clipboard — hãy bôi đen và copy thủ công!");
+      toast("Không thể tự sao chép. Hãy sao chép thủ công.");
     });
-  };
+  }
 
   function playPcAudioPacket(pkt) {
     if (!audioCtx) return;
     var sampleRate = pkt[1] | (pkt[2] << 8);
     var channels = pkt[3] || 2;
-    var pcmBytes = pkt.subarray(5);
+    var offset = 5;
+    if (!sampleRate) {
+      if (pkt.length < 9) return;
+      sampleRate = new DataView(pkt.buffer, pkt.byteOffset).getUint32(5, true);
+      offset = 9;
+    }
+    var pcmBytes = pkt.subarray(offset);
     var sampleCount = Math.floor(pcmBytes.length / 2);
     var frameCount = Math.floor(sampleCount / channels);
-    if (frameCount <= 0 || !sampleRate) return;
+    if (frameCount <= 0 || sampleRate < 8000 || sampleRate > 192000 || channels > 32) return;
 
     var audioBuf = audioCtx.createBuffer(channels, frameCount, sampleRate);
     var dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
@@ -1614,17 +1935,19 @@
     items.forEach(function (b) {
       var btn = document.createElement("button");
       btn.className = "deck-btn " + (b.Accent || "");
-      btn.innerHTML = (b.Icon || "⚡") + "<span>" + (b.Label || "") + "</span>";
+      btn.textContent = b.Icon || "⚡";
+      var label = document.createElement("span");
+      label.textContent = b.Label || "";
+      btn.appendChild(label);
       btn.onclick = function () {
-        sendWs({ type: "deck_exec", id: b.Id });
-        if (navigator.vibrate) navigator.vibrate(15);
-        toast("✓ " + b.Label);
+        if (sendAction({ type: "deck_exec", id: b.Id }) && navigator.vibrate) navigator.vibrate(15);
       };
       els.mDeckGrid.appendChild(btn);
     });
   }
 
   els.btnToggleAudio.onclick = function () {
+    if (!sendAction({ type: "audio_pref", wantsAudio: !wantsAudio })) return;
     wantsAudio = !wantsAudio;
     if (wantsAudio) {
       var Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1637,8 +1960,6 @@
     }
     els.btnToggleAudio.classList.toggle("active", wantsAudio);
     els.btnToggleAudio.textContent = wantsAudio ? "🔊 Loa PC: BẬT" : "🔊 Loa PC: Tắt";
-    sendWs({ type: "audio_pref", wantsAudio: wantsAudio });
-    toast(wantsAudio ? "Đang phát âm thanh từ Laptop ra Điện thoại!" : "Đã tắt âm thanh PC");
   };
 
   document.querySelectorAll("[data-mprof]").forEach(function (pill) {
@@ -1656,15 +1977,29 @@
     };
   });
 
-  // Drawing Tablet / Presentation Laser Pointer
   (function setupTablet() {
     var canvas = els.tabletCanvas;
     var drawing = false;
     var laserMode = false;
+    var dot = document.getElementById("laserDot");
+    var holdTimer;
+    var laserStarted;
     var lastPt = null;
 
+    function pointLaser(hold) {
+      if (!drawing || !laserMode) return;
+      if (!sendAction({ type: "laser_move", x: lastPt.x, y: lastPt.y, hold: hold })) return endDrawing();
+      if (!hold) {
+        dot.style.left = lastPt.x * 100 + "%";
+        dot.style.top = lastPt.y * 100 + "%";
+        dot.hidden = false;
+      }
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(function () { pointLaser(true); }, 250);
+    }
+
     function ensureSize() {
-      var rect = canvas.parentElement.getBoundingClientRect();
+      var rect = canvas.getBoundingClientRect();
       if (rect.width > 10 && rect.height > 10 && (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height))) {
         canvas.width = Math.floor(rect.width);
         canvas.height = Math.floor(rect.height);
@@ -1684,13 +2019,14 @@
 
     canvas.addEventListener("touchstart", function (e) {
       e.preventDefault();
-      ensureSize();
-      if (e.touches.length !== 1) return;
+      if (e.touches.length !== 1 || isReadOnly || activeMode !== "tablet") return endDrawing();
+      if (!laserMode) ensureSize();
       drawing = true;
       var p = mapToPc(e.touches[0].clientX, e.touches[0].clientY);
       lastPt = p;
       if (laserMode) {
-        sendWs({ type: "laser_move", x: p.x, y: p.y, color: "red" });
+        laserStarted = performance.now();
+        pointLaser(false);
       } else {
         sendWs({ type: "mouse_move", x: p.x, y: p.y });
         sendWs({ type: "mouse_btn", button: "left", action: "down" });
@@ -1699,12 +2035,16 @@
 
     canvas.addEventListener("touchmove", function (e) {
       e.preventDefault();
-      if (!drawing || e.touches.length !== 1) return;
+      if (!drawing || e.touches.length !== 1) return endDrawing();
       var p = mapToPc(e.touches[0].clientX, e.touches[0].clientY);
+      if (laserMode) {
+        lastPt = p;
+        return pointLaser(false);
+      }
       var ctx = canvas.getContext("2d");
       if (lastPt) {
-        ctx.strokeStyle = laserMode ? "#ff2d55" : "#00e5ff";
-        ctx.lineWidth = laserMode ? 4 : 3;
+        ctx.strokeStyle = "#00e5ff";
+        ctx.lineWidth = 3;
         ctx.lineCap = "round";
         ctx.beginPath();
         ctx.moveTo(lastPt.lx, lastPt.ly);
@@ -1712,44 +2052,70 @@
         ctx.stroke();
       }
       lastPt = p;
-      if (laserMode) {
-        sendWs({ type: "laser_move", x: p.x, y: p.y, color: "red" });
-      } else {
-        sendWs({ type: "mouse_move", x: p.x, y: p.y });
-      }
+      sendWs({ type: "mouse_move", x: p.x, y: p.y });
     }, { passive: false });
 
-    canvas.addEventListener("touchend", function (e) {
-      e.preventDefault();
+    endDrawing = function (e) {
+      if (e) e.preventDefault();
       if (drawing) {
+        if (laserMode && e?.type === "touchend") {
+          var remaining = 180 - (performance.now() - laserStarted);
+          if (remaining > 0) {
+            clearTimeout(holdTimer);
+            holdTimer = setTimeout(endDrawing, remaining);
+            return;
+          }
+        }
         drawing = false;
         lastPt = null;
         if (laserMode) {
+          clearTimeout(holdTimer);
+          dot.hidden = true;
           sendWs({ type: "laser_hide" });
-          canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
         } else {
           sendWs({ type: "mouse_btn", button: "left", action: "up" });
         }
       }
-    }, { passive: false });
+    };
+    canvas.addEventListener("touchend", endDrawing, { passive: false });
+    canvas.addEventListener("touchcancel", endDrawing, { passive: false });
 
-    els.btnTabletLaserToggle.onclick = function () {
-      laserMode = !laserMode;
+    var present = document.getElementById("btnPresent");
+    var notes = document.getElementById("presentNotes");
+    var tools = document.getElementById("presentTools");
+    function setLaserMode(enabled, presenting) {
+      endDrawing();
+      laserMode = enabled;
+      var view = document.getElementById("view-tablet");
+      view.classList.toggle("laser", laserMode);
+      view.classList.toggle("presenting", !!presenting);
+      present.setAttribute("aria-pressed", String(!!presenting));
+      present.textContent = presenting ? "Kết thúc" : "Trình chiếu";
+      tools.hidden = notes.hidden = !presenting;
+      notes.open = false;
+      updateScreenWakeLock();
       els.btnTabletLaserToggle.classList.toggle("active", laserMode);
-      els.btnTabletLaserToggle.textContent = laserMode ? "🔴 Đèn Laser: BẬT" : "🔴 Đèn Laser: Tắt";
-      els.tabletTitle.textContent = laserMode ? "Chiếu Laser Đỏ trực tiếp lên màn hình Laptop" : "Bảng vẽ & Ký tên lên Laptop";
-      if (!laserMode) sendWs({ type: "laser_hide" });
+      els.btnTabletLaserToggle.setAttribute("aria-pressed", String(laserMode));
+      els.btnTabletLaserToggle.textContent = laserMode ? "Tắt laser" : "Bật laser";
+      els.tabletTitle.textContent = laserMode ? "Giữ và rê trên ô lưới để chỉ trên laptop. Nhấc tay để ẩn." : "Vẽ và ký trên laptop";
+      if (presenting) els.tabletTitle.textContent = "Chọn cửa sổ slide trên PC. Rê trên lưới để chỉ laser.";
+    }
+    present.onclick = function () { setLaserMode(tools.hidden, tools.hidden); };
+    els.btnTabletLaserToggle.onclick = function () { setLaserMode(!laserMode); };
+    resetTablet = function () {
+      setLaserMode(false);
+      document.getElementById("speakerNotes").value = "";
+      canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
     };
     els.btnKeepAwakeMob.onclick = function () {
-      keepAwake = !keepAwake;
-      els.btnKeepAwakeMob.classList.toggle("active", keepAwake);
-      els.btnKeepAwakeMob.textContent = keepAwake ? "☀ Giữ PC sáng: BẬT" : "☀ Giữ PC sáng";
-      sendWs({ type: "keep_awake", enabled: keepAwake });
-      toast(keepAwake ? "PC sẽ không tự tắt màn hình!" : "Đã tắt chế độ giữ sáng PC");
+      var enabled = !keepAwake;
+      sendCommand({ type: "keep_awake", enabled: enabled }, function () {
+        syncMobileServerStatus({ keepAwake: enabled });
+        toast(enabled ? "PC sẽ không tự tắt màn hình!" : "Đã tắt chế độ giữ sáng PC");
+      });
     };
     els.btnQuickOcr.onclick = function () {
-      sendWs({ type: "ocr_quick" });
-      toast("Đang quét chữ từ màn hình Laptop...");
+      if (sendAction({ type: "ocr_quick" })) toast("Đang quét văn bản…");
     };
     els.btnTabletClear.onclick = function () {
       ensureSize();
@@ -1757,14 +2123,13 @@
     };
     els.btnTabletZone.onclick = function () {
       tabletFullScreen = !tabletFullScreen;
-      els.btnTabletZone.textContent = tabletFullScreen ? "📐 Vùng: Toàn MH" : "📐 Vùng: Giữa MH";
+      els.btnTabletZone.textContent = tabletFullScreen ? "Toàn màn hình" : "Vùng giữa";
     };
     els.btnTabletClick.onclick = function () {
       sendWs({ type: "mouse_btn", button: "left", action: "click" });
     };
   })();
 
-  // Wireless Gamepad + Gyroscope Steering
   (function setupGamepad() {
     var stickBase = document.getElementById("gpStickBase");
     var stickKnob = document.getElementById("gpStickKnob");
@@ -1960,17 +2325,38 @@
     };
   })();
 
+  function clearPrivateData() {
+    toggleMore(false);
+    if (dockDialog.open) dockDialog.close();
+    resetTablet();
+    replaceClip("");
+    enqueue.clear();
+    els.mobilePhotoOcrInput.value = "";
+    els.photoOcrStatus.textContent = "";
+    els.aiCopilotOverlay.style.display = "none";
+    els.aiCopilotResult.value = els.aiCopilotQ.value = "";
+    els.remoteTextInput.value = els.tpTextInput.value = "";
+    els.mobileSharedList.textContent = "";
+    deckButtons = [];
+    renderMobileDeck();
+  }
   function applyReadOnlyUi() {
-    if (!isReadOnly) return;
-    els.mStatusText.textContent = "👁️ Đang xem (Chỉ xem)";
-    els.bottomDock.style.display = "none";
-    ["btnVoiceCmd", "btnQuickOcr", "btnMobileAiCopilot", "btnToggleKeyboard", "btnDragMode", "btnRightClickQuick", "btnSwitchMonitor", "btnOnScreenTrackpad", "btnScrollMode", "btnFocusWindow", "edgeScrollStrip", "fsTrackpadBtn", "fsScrollBtn", "fsKbdBtn", "remoteCursor"].forEach(function (id) {
+    els.mStatusText.textContent = isReadOnly ? "Chỉ xem" : "Điều khiển";
+    els.bottomDock.style.display = isReadOnly ? "none" : "";
+    if (isReadOnly) {
+      endSessionMedia();
+      clearPrivateData();
+      if (activeMode !== "screen") document.querySelector('[data-mode="screen"]').click();
+      els.kbdDrawer.style.display = "none";
+      els.tableProfileDrawer.style.display = "none";
+      els.remoteCursor.style.display = "none";
+    }
+    ["btnVoiceCmd", "btnQuickOcr", "btnMobileAiCopilot", "btnToggleKeyboard", "btnDragMode", "btnRightClickQuick", "btnSwitchMonitor", "btnOnScreenTrackpad", "btnScrollMode", "btnFocusWindow", "edgeScrollStrip", "fsTrackpadBtn", "fsScrollBtn", "fsKbdBtn", "btnTableSetup"].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el) el.style.display = "none";
+      if (el) el.style.display = isReadOnly ? "none" : "";
     });
   }
 
-  // AI Co-Pilot modal
   if (els.btnMobileAiCopilot) {
     els.btnMobileAiCopilot.onclick = function () {
       els.aiCopilotOverlay.style.display = "grid";
@@ -1981,27 +2367,23 @@
   }
   if (els.btnAiCopilotRun) {
     els.btnAiCopilotRun.onclick = function () {
-      els.aiCopilotStatus.textContent = "⏳ Đang chụp màn hình PC, OCR & hỏi Ollama...";
-      sendWs({ type: "ai_copilot", question: (els.aiCopilotQ && els.aiCopilotQ.value) || "" });
+      var sent = sendAction({ type: "ai_copilot", question: els.aiCopilotQ.value });
+      els.aiCopilotStatus.textContent = sent ? "⏳ Đang phân tích màn hình…" : "Chưa gửi được câu hỏi.";
     };
   }
   if (els.btnAiCopilotCopy) {
     els.btnAiCopilotCopy.onclick = function () {
-      var v = els.aiCopilotResult.value || "";
-      if (v && navigator.clipboard) navigator.clipboard.writeText(v);
-      toast("Đã copy kết quả AI!");
+      copyText(els.aiCopilotResult.value);
     };
   }
   if (els.btnAiCopilotType) {
     els.btnAiCopilotType.onclick = function () {
       var v = (els.aiCopilotResult.value || "").trim();
       if (!v) return;
-      sendWs({ type: "key_text", text: v });
-      toast("⌨️ Đã gõ sang PC!");
+      sendCommand({ type: "key_text", text: v }, function () { toast("⌨️ Đã gõ sang PC!"); });
     };
   }
 
-  // Teleprompter auto-scroller
   var tpTimer = null;
   function stopTeleprompterUi() {
     if (tpTimer) { clearInterval(tpTimer); tpTimer = null; }
@@ -2028,7 +2410,6 @@
     };
   }
 
-  // Smart Voice-to-PC + Voice Intent AI (Vietnamese Web Speech API)
   els.btnVoiceCmd.onclick = function () {
     if (activeVoiceRec) {
       try { activeVoiceRec.stop(); } catch (e) {}
@@ -2053,25 +2434,22 @@
     rec.onresult = function (e) {
       var said = (e.results[0] && e.results[0][0] && e.results[0][0].transcript) ? e.results[0][0].transcript.trim() : "";
       var low = said.toLowerCase();
-      if (!said) return;
-      var looksLikeIntent =
-        low.indexOf("ra lệnh") >= 0 || low.indexOf("hẹn ") >= 0 ||
-        low.indexOf("tắt màn hình") >= 0 || low.indexOf("tắt máy") >= 0 ||
-        low.indexOf("khóa máy") >= 0 || low.indexOf("khoá máy") >= 0 ||
-        low.indexOf("ngủ") >= 0 || low.indexOf("chụp màn hình") >= 0 ||
-        low.indexOf("tăng âm") >= 0 || low.indexOf("giảm âm") >= 0 ||
-        low.indexOf("tạm dừng") >= 0 || low.indexOf("phát nhạc") >= 0 ||
-        low.indexOf("mở youtube") >= 0 || low.indexOf("mở facebook") >= 0 || low.indexOf("mở google") >= 0;
-      if (looksLikeIntent) {
-        sendWs({ type: "voice_intent", text: said });
-        toast("🤖 Đang chạy lệnh: " + said);
+      if (!said || activeVoiceRec !== rec) return;
+      var power = /^(?:ra lệnh\s+)?(?:hẹn\s+)?(tắt màn hình|khóa máy|khoá máy|ngủ|sleep|tắt máy)(?:\s+(?:sau\s+)?(\d+)\s*(?:phút|min))?[.!?]?$/.test(low) ||
+        /^(?:ra lệnh\s+)?hẹn\s+\d+\s*(?:phút|min)\s+(tắt màn hình|khóa máy|khoá máy|ngủ|sleep|tắt máy)[.!?]?$/.test(low);
+      if (power) {
+        if (confirm("Xác nhận lệnh nguồn trên Laptop “" + said + "”?")) {
+          sendAction({ type: "voice_intent", text: said, confirmed: true });
+        }
+      } else if (/^(ra lệnh\s+.+|chụp màn hình|tăng âm(?: lượng)?|giảm âm(?: lượng)?|tạm dừng|phát nhạc|mở (?:youtube|facebook|google))[.!?]?$/.test(low)) {
+        sendAction({ type: "voice_intent", text: said });
       } else {
-        sendWs({ type: "key_text", text: said + " " });
-        toast("🎙️ " + said);
+        sendCommand({ type: "key_text", text: said + " " }, function () { toast("🎙️ " + said); });
       }
     };
     rec.onerror = function (err) { toast("Lỗi mic: " + (err.error || "Không nghe được")); };
     rec.onend = function () {
+      if (activeVoiceRec !== rec) return;
       activeVoiceRec = null;
       els.btnVoiceCmd.classList.remove("active");
       els.btnVoiceCmd.textContent = "🎙️ Nói";
@@ -2079,22 +2457,28 @@
     rec.start();
   };
 
-  // Handoff Photo -> Auto OCR on PC
   els.mobilePhotoOcrInput.onchange = function () {
     var f = els.mobilePhotoOcrInput.files && els.mobilePhotoOcrInput.files[0];
-    if (!f) return;
-    els.uploadStatus.textContent = "Đang gửi ảnh & chạy OCR trên Laptop...";
+    if (!f || isReadOnly || manualDisconnected) return;
+    var requestSession = session;
+    els.mobilePhotoOcrInput.value = "";
+    els.photoOcrStatus.textContent = "Đang gửi ảnh và nhận diện chữ trên máy tính…";
     fetch("/api/handoff/photo-ocr?name=" + encodeURIComponent(f.name) + "&pin=" + encodeURIComponent(pin), {
       method: "POST",
       body: f
-    }).then(function (r) { return r.json(); }).then(function (res) {
+    }).then(async function (r) {
+      var res = await r.json();
+      if (requestSession !== session || isReadOnly) return;
+      if (!r.ok || res.ok !== true || !res.saved) throw new Error(res.error || "HTTP " + r.status);
       if (res.text) {
-        els.mobileClipText.value = res.text;
-        els.uploadStatus.textContent = "✓ Đã lưu " + res.saved + " & rút chữ vào Clipboard!";
+        syncClipboard(res.text);
+        els.photoOcrStatus.textContent = "✓ Đã lưu " + res.saved + ". Xem chữ trong Bộ nhớ tạm.";
         toast("🧠 Đã tách chữ từ ảnh!");
       } else {
-        els.uploadStatus.textContent = "Đã lưu " + (res.saved || "ảnh") + " (không nhận diện được chữ).";
+        els.photoOcrStatus.textContent = "Đã lưu " + (res.saved || "ảnh") + " (không nhận diện được chữ).";
       }
+    }).catch(function (err) {
+      if (requestSession === session && !isReadOnly) els.photoOcrStatus.textContent = "Không xác nhận được việc lưu ảnh. " + err.message;
     });
   };
 
@@ -2104,21 +2488,24 @@
       toast("Hãy dán link http:// hoặc https:// vào ô trên trước!");
       return;
     }
-    sendWs({ type: "handoff_open_url", url: txt });
-    toast("🌐 Đã mở link trên trình duyệt Laptop!");
+    sendCommand({ type: "handoff_open_url", url: txt }, function () {
+      toast("🌐 Đã mở liên kết trên máy tính.");
+    });
   };
 
   document.querySelectorAll("[data-mpwr]").forEach(function (b) {
     b.onclick = function () {
       var act = b.getAttribute("data-mpwr");
-      var mins = Number(b.getAttribute("data-mmins") || 0);
-      sendWs({ type: "power_timer", action: act, minutes: mins });
-      toast(mins > 0 ? ("⏰ Hẹn giờ " + act + " sau " + mins + " phút") : ("Đã gửi lệnh " + act));
+      if (!/^\d+$/.test(b.dataset.mmins)) return toast("Thời gian không hợp lệ.");
+      var mins = Number(b.dataset.mmins);
+      if (!confirm("Xác nhận " + b.textContent.trim() + "?")) return;
+      sendCommand({ type: "power_timer", action: act, minutes: mins, confirmed: true }, function () {
+        toast(mins > 0 ? ("⏰ Hẹn giờ " + act + " sau " + mins + " phút") : ("PC đã nhận lệnh " + act));
+      });
     };
   });
   els.btnMobileCancelPwr.onclick = function () {
-    sendWs({ type: "power_timer", cancel: true });
-    toast("Đã hủy hẹn giờ nguồn!");
+    sendCommand({ type: "power_timer", cancel: true }, function () { toast("Đã hủy hẹn giờ nguồn!"); });
   };
 
   var tableProf = {
@@ -2132,11 +2519,11 @@
   function applySavedLocalTableProfile() {
     try {
       var raw = localStorage.getItem("nexlink_table_profile");
-      if (raw) applyTableProfileUi(JSON.parse(raw), false);
+      if (raw) applyTableProfileUi(JSON.parse(raw));
     } catch (e) {}
   }
 
-  function applyTableProfileUi(p, persistToServer) {
+  function applyTableProfileUi(p) {
     if (!p) return;
     if (p.DisplayMode || p.displayMode) tableProf.displayMode = p.DisplayMode || p.displayMode;
     if (p.Orientation || p.orientation) tableProf.orientation = p.Orientation || p.orientation;
@@ -2173,21 +2560,33 @@
     }
 
     try { localStorage.setItem("nexlink_table_profile", JSON.stringify(tableProf)); } catch (e) {}
-    if (persistToServer) {
-      sendWs({
-        type: "display_profile_save",
-        device: deviceLabel(),
-        displayMode: tableProf.displayMode,
-        orientation: tableProf.orientation,
-        deskSide: tableProf.deskSide,
-        readingPreset: tableProf.readingPreset,
-        zoomScale: tableProf.zoomScale
-      });
-    }
+  }
+
+  function saveTableProfile(changes) {
+    var profile = Object.assign({}, tableProf, changes);
+    sendCommand(Object.assign({ type: "display_profile_save", device: deviceKey }, profile), function () {
+      applyTableProfileUi(profile);
+      toast("Đã lưu hồ sơ màn hình.");
+    });
   }
 
   function syncMobileServerStatus(s) {
     if (!s) return;
+    if (s.version) els.mVersion.textContent = "v" + s.version;
+    if (s.replay) renderReplay(s.replay);
+    if (s.monitors) monitorCount = s.monitors.length;
+    if (typeof s.stream?.paused === "boolean" && streamPaused !== s.stream.paused) {
+      streamPaused = s.stream.paused;
+      if (streamPaused) {
+        cancelScreenTouch();
+        waitForFrame(true);
+      } else if (activeMode === "screen") {
+        waitForFrame(true);
+        sendWs({ type: "request_keyframe" });
+      }
+    }
+    if (s.stream && Number.isInteger(s.stream.monitorIndex)) currentMonitor = s.stream.monitorIndex;
+    if (s.powerTimer) renderPowerTimer(s.powerTimer);
     if (s.stream && typeof s.stream.focusWindow === "boolean") {
       focusWindow = s.stream.focusWindow;
       if (els.btnFocusWindow) els.btnFocusWindow.classList.toggle("active", focusWindow);
@@ -2221,63 +2620,37 @@
       els.tableProfileDrawer.style.display = show ? "flex" : "none";
     };
   }
-  if (els.btnMobMirror) {
-    els.btnMobMirror.onclick = function () {
-      tableProf.displayMode = "mirror";
-      applyTableProfileUi(tableProf, true);
-      sendWs({ type: "display_mode", mode: "mirror", stop: true });
-      toast("🪞 Chuyển về Chiếu bản sao");
-    };
+  function changeDisplayMode(mode) {
+    sendCommand({ type: "display_mode", mode: mode, stop: mode === "mirror" }, function () {
+      saveTableProfile({ displayMode: mode });
+    });
   }
-  if (els.btnMobExtend) {
-    els.btnMobExtend.onclick = function () {
-      tableProf.displayMode = "extend";
-      applyTableProfileUi(tableProf, true);
-      sendWs({ type: "display_mode", mode: "extend", stop: false });
-      toast("🖥️+ Đã bật Màn hình phụ!");
-    };
-  }
-  if (els.btnMobStopExtend) {
-    els.btnMobStopExtend.onclick = function () {
-      tableProf.displayMode = "mirror";
-      applyTableProfileUi(tableProf, true);
-      sendWs({ type: "display_mode", mode: "mirror", stop: true });
-      toast("⏹ Đã ngừng màn phụ & gọi cửa sổ về Laptop!");
-    };
-  }
+  els.btnMobMirror.onclick = els.btnMobStopExtend.onclick = function () { changeDisplayMode("mirror"); };
+  els.btnMobExtend.onclick = function () { changeDisplayMode("extend"); };
   if (els.btnMobShuttle) {
     els.btnMobShuttle.onclick = function () {
-      sendWs({ type: "display_shuttle" });
-      toast("🚀 Đang đưa/ghim cửa sổ hiện tại...");
+      sendAction({ type: "display_shuttle" });
     };
   }
   if (els.btnMobRescue) {
     els.btnMobRescue.onclick = function () {
-      sendWs({ type: "display_rescue" });
-      toast("🛟 Đang gọi cửa sổ về Laptop...");
+      sendAction({ type: "display_rescue" });
     };
   }
   document.querySelectorAll("[data-ori]").forEach(function (b) {
     b.onclick = function () {
-      tableProf.orientation = b.getAttribute("data-ori");
-      applyTableProfileUi(tableProf, true);
-      toast("📱 Đã lưu hướng: " + (tableProf.orientation === "portrait" ? "Dọc" : "Ngang"));
+      saveTableProfile({ orientation: b.getAttribute("data-ori") });
     };
   });
   document.querySelectorAll("[data-side]").forEach(function (b) {
     b.onclick = function () {
-      tableProf.deskSide = b.getAttribute("data-side");
-      applyTableProfileUi(tableProf, true);
-      toast("📐 Đã lưu đặt máy bên " + (tableProf.deskSide === "left" ? "Trái" : "Phải"));
+      saveTableProfile({ deskSide: b.getAttribute("data-side") });
     };
   });
   document.querySelectorAll("[data-read]").forEach(function (b) {
     b.onclick = function () {
       var mode = b.getAttribute("data-read");
-      tableProf.readingPreset = mode;
-      tableProf.zoomScale = mode === "large_text" ? 1.5 : 1.0;
-      applyTableProfileUi(tableProf, true);
-      toast(mode === "large_text" ? "📖 Đã lưu cỡ chữ lớn (1.5x)" : "🔍 Đã đặt vừa khung");
+      saveTableProfile({ readingPreset: mode, zoomScale: mode === "large_text" ? 1.5 : 1.0 });
     };
   });
 

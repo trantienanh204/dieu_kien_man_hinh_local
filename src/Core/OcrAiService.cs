@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -10,9 +9,6 @@ using NexLink.Net;
 
 namespace NexLink.Core
 {
-    /// <summary>
-    /// Offline Windows.Media.Ocr text extractor and optional local Ollama AI assistant.
-    /// </summary>
     public static class OcrAiService
     {
         public static string ExtractTextFromImageBytes(byte[] imageBytes, out string error)
@@ -53,27 +49,11 @@ namespace NexLink.Core
                     "$lines=$res.Lines|ForEach-Object{$_.Text};" +
                     "Write-Output($lines -join [Environment]::NewLine);";
 
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
-                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + psScript.Replace("\"", "\\\"") + "\"";
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.CreateNoWindow = true;
-
-                using (Process p = Process.Start(psi))
-                {
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit(12000);
-                    if (p.ExitCode != 0 && string.IsNullOrEmpty(stdout))
-                    {
-                        error = string.IsNullOrEmpty(stderr) ? "OCR thất bại." : stderr.Trim();
-                        return "";
-                    }
-                    return (stdout ?? "").Trim();
-                }
+                string output;
+                string args = "-NoProfile -ExecutionPolicy Bypass -Command \"" + psScript.Replace("\"", "\\\"") + "\"";
+                if (ProcessRunner.TryRun("powershell.exe", args, 12000, out output)) return output.Trim();
+                error = output.Trim();
+                return "";
             }
             catch (Exception ex)
             {
@@ -96,8 +76,8 @@ namespace NexLink.Core
             {
                 int x = Math.Max(0, Math.Min(src.Width - 1, (int)Math.Round(nx * src.Width)));
                 int y = Math.Max(0, Math.Min(src.Height - 1, (int)Math.Round(ny * src.Height)));
-                int w = Math.Max(16, Math.Min(src.Width - x, (int)Math.Round(nw * src.Width)));
-                int h = Math.Max(16, Math.Min(src.Height - y, (int)Math.Round(nh * src.Height)));
+                int w = Math.Max(1, Math.Min(src.Width - x, (int)Math.Round(nw * src.Width)));
+                int h = Math.Max(1, Math.Min(src.Height - y, (int)Math.Round(nh * src.Height)));
 
                 using (Bitmap cropped = src.Clone(new Rectangle(x, y, w, h), src.PixelFormat))
                 using (MemoryStream outMs = new MemoryStream())

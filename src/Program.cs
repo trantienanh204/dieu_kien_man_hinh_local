@@ -54,6 +54,49 @@ namespace NexLink
             string webDir = ResolveWebDir(baseDir);
             string dataDir = Path.Combine(baseDir, "data");
 
+            Directory.CreateDirectory(dataDir);
+            string lockPath = Path.Combine(dataDir, "instance.lock");
+            FileStream lease;
+            try
+            {
+                lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+            }
+            catch (IOException ex)
+            {
+                if ((ex.HResult & 0xffff) != 32) throw;
+                if (!noBrowser) OpenRunningDashboard(lockPath);
+                return;
+            }
+            using (lease)
+            {
+                lease.SetLength(0);
+                Run(args, port, pin, noBrowser, noTray, webDir, dataDir, lease);
+            }
+        }
+
+        private static void OpenRunningDashboard(string path)
+        {
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                try
+                {
+                    int port;
+                    using (var reader = new BinaryReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                        port = reader.ReadInt32();
+                    if (port > 0 && port < 65535 && IsExistingNexLinkAlive(port))
+                    {
+                        TrayApp.OpenDashboard("http://127.0.0.1:" + port + "/desktop");
+                        return;
+                    }
+                }
+                catch (IOException) { }
+                Thread.Sleep(150);
+            }
+            MessageBox.Show("NexLink đang khởi động hoặc chưa phản hồi. Hãy thử lại sau.", "NexLink Studio");
+        }
+
+        private static void Run(string[] args, int port, string pin, bool noBrowser, bool noTray, string webDir, string dataDir, FileStream lease)
+        {
             AppSettingsManager preSettings = new AppSettingsManager(dataDir);
             AppSettingsData preCfg = preSettings.GetSnapshot();
             bool explicitPortArg = false;
@@ -92,9 +135,10 @@ namespace NexLink
             }
 
             NexLinkHost host = new NexLinkHost(port, webDir, dataDir, pin);
-            host.Start();
 
             string dashboardUrl = string.Format("http://127.0.0.1:{0}/desktop", host.HttpPort);
+            lease.Write(BitConverter.GetBytes(host.HttpPort), 0, 4);
+            lease.Flush();
             List<NetAddressOption> addrs = NetworkHelper.GetLanAddresses();
             string lanIp = addrs.Count > 0 ? addrs[0].Ip : "127.0.0.1";
 
@@ -107,25 +151,38 @@ namespace NexLink
             Console.WriteLine("  WebDir    : " + webDir);
             Console.WriteLine("==========================================");
 
-            if (!noBrowser)
+            try
             {
-                TrayApp.OpenDashboard(dashboardUrl);
-            }
-
-            if (noTray)
-            {
-                ManualResetEvent quit = new ManualResetEvent(false);
-                Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e)
+                if (noTray)
                 {
-                    e.Cancel = true;
-                    quit.Set();
-                };
-                quit.WaitOne();
-                host.Stop();
-                return;
+                    using (var quit = new ManualResetEvent(false))
+                    {
+                        host.ExitRequested = () => quit.Set();
+                        Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e)
+                        {
+                            e.Cancel = true;
+                            quit.Set();
+                        };
+                        host.Start();
+                        if (!noBrowser) TrayApp.OpenDashboard(dashboardUrl);
+                        quit.WaitOne();
+                    }
+                }
+                else
+                {
+                    using (var tray = new TrayApp(host, dashboardUrl))
+                    {
+                        host.Start();
+                        if (!noBrowser) TrayApp.OpenDashboard(dashboardUrl);
+                        Application.Run(tray);
+                    }
+                }
             }
-
-            Application.Run(new TrayApp(host, dashboardUrl));
+            finally
+            {
+                host.ExitRequested = null;
+                host.Stop();
+            }
         }
 
         private static bool IsExistingNexLinkAlive(int port)
@@ -133,6 +190,8 @@ namespace NexLink
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/api/info", port));
+                req.Proxy = null;
+                req.AllowAutoRedirect = false;
                 req.Timeout = 800;
                 req.ReadWriteTimeout = 800;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -23,9 +22,6 @@ namespace NexLink.Core
         public string SeenAt { get; set; }
     }
 
-    /// <summary>
-    /// Reads Android battery level and recent notifications over ADB without installing any phone APK.
-    /// </summary>
     public static class AdbNotificationWatcher
     {
         public static AndroidBatteryInfo ParseBattery(string dumpsysOutput)
@@ -174,28 +170,8 @@ namespace NexLink.Core
 
         private static string RunAdbQuick(string exe, string args, int timeoutMs)
         {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = exe;
-                psi.Arguments = args;
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
-                psi.CreateNoWindow = true;
-                using (Process p = Process.Start(psi))
-                {
-                    string outStr = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(timeoutMs);
-                    return outStr;
-                }
-            }
-            catch
-            {
-                return "";
-            }
+            string output;
+            return ProcessRunner.TryRun(exe, args, timeoutMs, out output) ? output : "";
         }
     }
 }

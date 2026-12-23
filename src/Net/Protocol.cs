@@ -6,9 +6,6 @@ using System.Web.Script.Serialization;
 
 namespace NexLink.Net
 {
-    /// <summary>
-    /// Binary frame types and lightweight JSON helpers for WebSocket communication.
-    /// </summary>
     public static class Protocol
     {
         public const byte FRAME_LAPTOP_SCREEN = 0x01;
@@ -62,20 +59,30 @@ namespace NexLink.Net
         /// [1..2] = sampleRate (uint16 LE)
         /// [3] = channels (1 or 2)
         /// [4] = bitsPerSample (16)
-        /// [5..N] = PCM int16 LE bytes
+        /// A zero 16-bit rate indicates an extended 32-bit LE rate at [5..8].
+        /// PCM16 bytes start at offset 5 (normal) or 9 (extended).
         /// </summary>
         public static byte[] PackAudioFrame(int sampleRate, int channels, byte[] pcmBytes)
         {
             int len = pcmBytes != null ? pcmBytes.Length : 0;
-            byte[] pkt = new byte[5 + len];
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException("sampleRate");
+            int offset = sampleRate > ushort.MaxValue ? 9 : 5;
+            byte[] pkt = new byte[offset + len];
             pkt[0] = FRAME_LAPTOP_AUDIO;
-            pkt[1] = (byte)(sampleRate & 0xFF);
-            pkt[2] = (byte)((sampleRate >> 8) & 0xFF);
+            if (offset == 9)
+            {
+                for (int i = 0; i < 4; i++) pkt[5 + i] = (byte)(sampleRate >> (8 * i));
+            }
+            else
+            {
+                pkt[1] = (byte)sampleRate;
+                pkt[2] = (byte)(sampleRate >> 8);
+            }
             pkt[3] = (byte)(channels & 0xFF);
             pkt[4] = 16;
             if (len > 0)
             {
-                Buffer.BlockCopy(pcmBytes, 0, pkt, 5, len);
+                Buffer.BlockCopy(pcmBytes, 0, pkt, offset, len);
             }
             return pkt;
         }
