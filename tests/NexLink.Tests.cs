@@ -240,6 +240,46 @@ namespace NexLink.Tests
                 object[] glFakeCookie = new object[] { MkReq("GET", "/api/info", "192.168.1.50", "192.168.1.1:39881", null, "nexlink_sess=deadbeef", true), 0, null };
                 Check(!(bool)preCheck.Invoke(host, glFakeCookie) && ((HttpResponseData)glFakeCookie[2]).StatusCode == 429, "global-lockout-fake-cookie-429");
 
+                // Viewer / cookie-only reload must NOT clear IP lockout (test on a fresh host without global lockout)
+                string tmp2 = Path.Combine(Path.GetTempPath(), "nexlink_tests_vlock_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmp2);
+                try
+                {
+                    var host2 = new NexLinkHost(39882, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "web"), tmp2, null);
+                    var pre2 = typeof(NexLinkHost).GetMethod("PreCheckHttp", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var handle2 = typeof(NexLinkHost).GetMethod("HandleHttp", BindingFlags.NonPublic | BindingFlags.Instance);
+                    string viewerPin = (string)typeof(NexLinkHost).GetField("_viewerPin", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(host2);
+
+                    var vLogin = MkReq("POST", "/api/auth", "192.168.1.77", "192.168.1.1:39883", null, null, true);
+                    vLogin.Body = Encoding.UTF8.GetBytes("{\"pin\":\"" + viewerPin + "\",\"mode\":\"view\"}");
+                    var vLoginResp = (HttpResponseData)handle2.Invoke(host2, new object[] { vLogin });
+                    string vCookie = vLoginResp.ExtraHeaders["Set-Cookie"].Split(';')[0];
+
+                    // 5 wrong Control PIN guesses lock IP 192.168.1.77
+                    for (int i = 0; i < 5; i++)
+                    {
+                        var g = MkReq("POST", "/api/auth", "192.168.1.77", "192.168.1.1:39883", null, vCookie, true);
+                        g.Body = Encoding.UTF8.GetBytes("{\"pin\":\"000000\"}");
+                        var gr = (HttpResponseData)handle2.Invoke(host2, new object[] { g });
+                        Check(gr.StatusCode == 401, "viewer-guess-" + (i + 1) + "-401");
+                    }
+
+                    // Viewer reloads with empty PIN + valid cookie -> allowed, must NOT clear IP lockout
+                    var vReload = MkReq("POST", "/api/auth", "192.168.1.77", "192.168.1.1:39883", null, vCookie, true);
+                    vReload.Body = Encoding.UTF8.GetBytes("{\"pin\":\"\",\"mode\":\"view\"}");
+                    var vReloadResp = (HttpResponseData)handle2.Invoke(host2, new object[] { vReload });
+                    Check(vReloadResp.StatusCode == 200, "viewer-reload-still-allowed-while-ip-locked");
+
+                    // Re-login with viewer PIN must also NOT clear IP lockout (already 429)
+                    var vReGuess = MkReq("POST", "/api/auth", "192.168.1.77", "192.168.1.1:39883", null, vCookie, true);
+                    vReGuess.Body = Encoding.UTF8.GetBytes("{\"pin\":\"111111\"}");
+                    var vReGuessResp = (HttpResponseData)handle2.Invoke(host2, new object[] { vReGuess });
+                    Check(vReGuessResp.StatusCode == 429, "viewer-cookie-reload-did-not-clear-ip-lockout", "status=" + vReGuessResp.StatusCode);
+
+                    host2.Stop();
+                }
+                finally { try { Directory.Delete(tmp2, true); } catch { } }
+
                 host.Stop();
             }
             finally { try { Directory.Delete(tmp, true); } catch { } }

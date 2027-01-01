@@ -984,7 +984,7 @@ namespace NexLink.Core
                 }
                 if (ok)
                 {
-                    ClearAuthFailure(clientIp);
+                    if (!cookieOnly && !readOnly) ClearAuthFailure(clientIp);
                 }
                 else
                 {
@@ -2059,7 +2059,6 @@ namespace NexLink.Core
                 client.IsClosed = true;
                 return;
             }
-            ClearAuthFailure(clientIp);
 
             bool adminLocal = IsAdminLocal(req);
             client.IsReadOnly = viewer && (!adminLocal || client.Role == "mobile");
