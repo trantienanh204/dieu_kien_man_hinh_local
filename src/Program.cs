@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using NexLink.Core;
@@ -46,7 +48,9 @@ namespace NexLink
                 }
                 else if (a.StartsWith("--pin=", StringComparison.OrdinalIgnoreCase))
                 {
-                    pin = a.Substring(6);
+                    string candidate = a.Substring(6).Trim();
+                    if (Regex.IsMatch(candidate, "^[0-9]{4,8}$")) pin = candidate;
+                    else Console.WriteLine("Ignoring invalid --pin value (must be 4-8 digits).");
                 }
             }
 
@@ -81,11 +85,24 @@ namespace NexLink
                 try
                 {
                     int port;
-                    using (var reader = new BinaryReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                    string token = "";
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var reader = new BinaryReader(fs, Encoding.UTF8))
+                    {
                         port = reader.ReadInt32();
+                        if (fs.Length > 4)
+                        {
+                            byte[] rest = new byte[Math.Min(128, (int)(fs.Length - 4))];
+                            int n = fs.Read(rest, 0, rest.Length);
+                            if (n > 0) token = Encoding.UTF8.GetString(rest, 0, n).Trim();
+                        }
+                    }
                     if (port > 0 && port < 65535 && IsExistingNexLinkAlive(port))
                     {
-                        TrayApp.OpenDashboard("http://127.0.0.1:" + port + "/desktop");
+                        string url = string.IsNullOrEmpty(token)
+                            ? ("http://127.0.0.1:" + port + "/desktop")
+                            : ("http://127.0.0.1:" + port + "/desktop?admin=" + Uri.EscapeDataString(token));
+                        TrayApp.OpenDashboard(url);
                         return;
                     }
                 }
@@ -136,8 +153,10 @@ namespace NexLink
 
             NexLinkHost host = new NexLinkHost(port, webDir, dataDir, pin);
 
-            string dashboardUrl = string.Format("http://127.0.0.1:{0}/desktop", host.HttpPort);
+            string dashboardUrl = host.DashboardUrl;
             lease.Write(BitConverter.GetBytes(host.HttpPort), 0, 4);
+            byte[] tokBytes = Encoding.UTF8.GetBytes(host.AdminToken);
+            lease.Write(tokBytes, 0, tokBytes.Length);
             lease.Flush();
             List<NetAddressOption> addrs = NetworkHelper.GetLanAddresses();
             string lanIp = addrs.Count > 0 ? addrs[0].Ip : "127.0.0.1";
@@ -189,7 +208,7 @@ namespace NexLink
         {
             try
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/api/info", port));
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/api/health", port));
                 req.Proxy = null;
                 req.AllowAutoRedirect = false;
                 req.Timeout = 800;

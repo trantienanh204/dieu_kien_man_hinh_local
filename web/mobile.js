@@ -4,9 +4,7 @@
   var params = new URLSearchParams(location.search);
   var connectMode = params.get("mode") || "";
   var pin = params.get("pin") || "";
-  if (!pin && connectMode.toLowerCase() !== "view") {
-    try { pin = localStorage.getItem("nexlink_pin") || ""; } catch (e) {}
-  }
+  try { localStorage.removeItem("nexlink_pin"); } catch (e) {}
   if (params.has("pin") && window.history && window.history.replaceState) {
     try {
       var cleanUrl = location.pathname + (connectMode ? ("?mode=" + encodeURIComponent(connectMode)) : "");
@@ -214,9 +212,7 @@
         if (r.ok && res.ok === true) {
           pin = candidatePin;
           isReadOnly = !!res.readOnly;
-          if (!isReadOnly) {
-            try { localStorage.setItem("nexlink_pin", pin); } catch (e) {}
-          }
+          try { localStorage.removeItem("nexlink_pin"); } catch (e) {}
           els.pinOverlay.style.display = "none";
           els.pinInput.value = "";
           applyReadOnlyUi();
@@ -395,7 +391,15 @@
           }
           if (els.aiCopilotResult) els.aiCopilotResult.value = msg.answer || msg.ocr || "";
         } else if (msg.type === "voice_intent_result") {
-          toast((msg.ok ? "✅ " : "⚠️ ") + (msg.summary || ""));
+          if (msg.needsConfirm && msg.spoken) {
+            if (confirm("Xác nhận thực hiện lệnh AI?\n" + (msg.summary || ""))) {
+              sendAction({ type: "voice_intent", text: msg.spoken, confirmed: true });
+            } else {
+              toast("Đã hủy lệnh AI.");
+            }
+          } else {
+            toast((msg.ok ? "✅ " : "⚠️ ") + (msg.summary || ""));
+          }
         } else if (msg.type === "status") {
           syncMobileServerStatus(msg.status);
           if (msg.status && msg.status.extended) renderMobileExtended(msg.status.extended);

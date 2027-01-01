@@ -230,45 +230,80 @@ namespace NexLink.Core
                     string zipPath = Path.Combine(toolsDir, "scrcpy-win64.zip");
                     string extractDir = Path.Combine(toolsDir, "scrcpy");
 
+                    string zipFileName = Path.GetFileName(new Uri(downloadUrl).AbsolutePath);
+                    string expectedSha256 = ExtractSha256ForAsset(apiJson, zipFileName);
+                    if (string.IsNullOrEmpty(expectedSha256))
+                    {
+                        string sumsUrl = ExtractSha256SumsUrl(apiJson);
+                        if (!string.IsNullOrEmpty(sumsUrl))
+                        {
+                            using (WebClient wcSums = new WebClient())
+                            {
+                                wcSums.Headers[HttpRequestHeader.UserAgent] = "NexLinkStudio/1.0";
+                                wcSums.Encoding = Encoding.UTF8;
+                                expectedSha256 = ParseSha256FromSums(wcSums.DownloadString(sumsUrl), zipFileName);
+                            }
+                        }
+                    }
+                    if (string.IsNullOrEmpty(expectedSha256))
+                    {
+                        throw new InvalidDataException("Không tìm thấy mã kiểm tra SHA-256 cho gói scrcpy.");
+                    }
+
                     _installProgress = 10;
                     _lastMessage = "Đang tải gói scrcpy + adb...";
                     if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
 
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(downloadUrl);
-                    req.UserAgent = "NexLinkStudio/1.0";
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                    using (Stream rs = resp.GetResponseStream())
-                    using (FileStream fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write))
+                    try
                     {
-                        long total = resp.ContentLength;
-                        byte[] buf = new byte[32768];
-                        long readSum = 0;
-                        int lastPct = 10;
-                        int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(downloadUrl);
+                        req.UserAgent = "NexLinkStudio/1.0";
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (Stream rs = resp.GetResponseStream())
+                        using (FileStream fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write))
                         {
-                            fs.Write(buf, 0, n);
-                            readSum += n;
-                            if (total > 0)
+                            long total = resp.ContentLength;
+                            byte[] buf = new byte[32768];
+                            long readSum = 0;
+                            int lastPct = 10;
+                            int n;
+                            while ((n = rs.Read(buf, 0, buf.Length)) > 0)
                             {
-                                int pct = 10 + (int)((readSum * 75L) / total);
-                                if (pct != lastPct)
+                                fs.Write(buf, 0, n);
+                                readSum += n;
+                                if (total > 0)
                                 {
-                                    lastPct = pct;
-                                    _installProgress = pct;
-                                    _lastMessage = string.Format("Đang tải scrcpy + adb ({0}%)...", pct);
-                                    if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+                                    int pct = 10 + (int)((readSum * 75L) / total);
+                                    if (pct != lastPct)
+                                    {
+                                        lastPct = pct;
+                                        _installProgress = pct;
+                                        _lastMessage = string.Format("Đang tải scrcpy + adb ({0}%)...", pct);
+                                        if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+                                    }
                                 }
                             }
                         }
+
+                        _installProgress = 87;
+                        _lastMessage = "Đang kiểm tra toàn vẹn SHA-256...";
+                        if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+                        string actualSha256 = FileTransferManager.ComputeSha256Hex(zipPath);
+                        if (!FileTransferManager.FixedTimeEquals(actualSha256.ToLowerInvariant(), expectedSha256.ToLowerInvariant()))
+                        {
+                            throw new InvalidDataException("Kiểm tra toàn vẹn SHA-256 thất bại — đã hủy giải nén scrcpy.");
+                        }
+
+                        _installProgress = 90;
+                        _lastMessage = "Đang giải nén vào tools/scrcpy...";
+                        if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
+
+                        InstallArchive(zipPath, extractDir);
                     }
-
-                    _installProgress = 90;
-                    _lastMessage = "Đang giải nén vào tools/scrcpy...";
-                    if (onProgress != null) onProgress(true, _installProgress, _lastMessage);
-
-                    InstallArchive(zipPath, extractDir);
-                    try { File.Delete(zipPath); } catch { }
+                    finally
+                    {
+                        try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                    }
 
                     _installProgress = 100;
                     _lastMessage = "Cài đặt ADB + scrcpy thành công! Hãy cắm cáp USB và bật USB Debugging.";
@@ -322,6 +357,56 @@ namespace NexLink.Core
             if (string.IsNullOrEmpty(releaseJson)) return null;
             Match m = Regex.Match(releaseJson, @"https://[^""'\s]+scrcpy-win64[^""'\s]*\.zip", RegexOptions.IgnoreCase);
             return m.Success ? m.Value : null;
+        }
+
+        public static string ExtractSha256SumsUrl(string releaseJson)
+        {
+            if (string.IsNullOrEmpty(releaseJson)) return null;
+            Match m = Regex.Match(releaseJson, @"https://[^""'\s]+SHA256SUMS\.txt", RegexOptions.IgnoreCase);
+            return m.Success ? m.Value : null;
+        }
+
+        public static string ExtractSha256ForAsset(string releaseJson, string assetName)
+        {
+            if (string.IsNullOrEmpty(releaseJson) || string.IsNullOrEmpty(assetName)) return null;
+            try
+            {
+                Dictionary<string, object> parsed = NexLink.Net.Protocol.ParseJson(releaseJson);
+                object rawAssets;
+                if (parsed.TryGetValue("assets", out rawAssets) && rawAssets is object[])
+                {
+                    foreach (object item in (object[])rawAssets)
+                    {
+                        Dictionary<string, object> asset = item as Dictionary<string, object>;
+                        if (asset == null) continue;
+                        string name = NexLink.Net.Protocol.GetString(asset, "name", "");
+                        if (!string.Equals(name, assetName, StringComparison.OrdinalIgnoreCase)) continue;
+                        string digest = NexLink.Net.Protocol.GetString(asset, "digest", "");
+                        if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string hex = digest.Substring(7).Trim();
+                            if (Regex.IsMatch(hex, "^[0-9a-fA-F]{64}$")) return hex.ToLowerInvariant();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string ParseSha256FromSums(string sumsText, string assetName)
+        {
+            if (string.IsNullOrEmpty(sumsText) || string.IsNullOrEmpty(assetName)) return null;
+            string[] lines = sumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string line in lines)
+            {
+                Match m = Regex.Match(line.Trim(), @"^([0-9a-fA-F]{64})\s+\*?(\S+)$");
+                if (m.Success && string.Equals(Path.GetFileName(m.Groups[2].Value), assetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return m.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+            return null;
         }
 
         public bool LaunchScrcpy(string serial, int maxSize, int maxFps, bool turnScreenOff)

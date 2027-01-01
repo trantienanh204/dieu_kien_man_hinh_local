@@ -116,6 +116,7 @@ namespace NexLink.Net
         private const int MAX_CONCURRENT_HTTP = 64;
         private const int MAX_CONCURRENT_WS = 32;
         private const int MAX_CONCURRENT_CONNECTIONS = 128;
+        private const int MAX_CONCURRENT_PER_IP = 32;
         private const int HEADER_STEP_READ_TIMEOUT_MS = 4000;
         private const int HEADER_TOTAL_TIMEOUT_MS = 10000;
 
@@ -130,6 +131,8 @@ namespace NexLink.Net
         private volatile bool _running;
         private int _activeConnections = 0;
         private int _activeHttpWorkers = 0;
+        private readonly object _ipCountLock = new object();
+        private readonly Dictionary<string, int> _connectionsPerIp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private readonly object _clientsLock = new object();
         private readonly List<WsClient> _clients = new List<WsClient>();
 
@@ -469,17 +472,44 @@ namespace NexLink.Net
                         try { tcp.Close(); } catch { }
                         continue;
                     }
+                    string acceptedIp = "unknown";
+                    try
+                    {
+                        IPEndPoint aep = tcp.Client.RemoteEndPoint as IPEndPoint;
+                        if (aep != null) acceptedIp = aep.Address.ToString().Replace("::ffff:", "");
+                    }
+                    catch { }
+                    bool isLoopbackPeer = acceptedIp == "127.0.0.1" || acceptedIp == "::1";
+                    if (!isLoopbackPeer)
+                    {
+                        bool ipLimited = false;
+                        lock (_ipCountLock)
+                        {
+                            int cur;
+                            _connectionsPerIp.TryGetValue(acceptedIp, out cur);
+                            if (cur >= MAX_CONCURRENT_PER_IP) ipLimited = true;
+                            else _connectionsPerIp[acceptedIp] = cur + 1;
+                        }
+                        if (ipLimited)
+                        {
+                            Interlocked.Decrement(ref _activeConnections);
+                            try { tcp.Close(); } catch { }
+                            continue;
+                        }
+                    }
                     tcp.NoDelay = true;
                     tcp.ReceiveTimeout = HEADER_STEP_READ_TIMEOUT_MS;
                     tcp.SendTimeout = 15000;
                     try
                     {
-                        Thread clientThread = new Thread(delegate() { HandleConnection(tcp, useTls); });
+                        string ipToken = isLoopbackPeer ? null : acceptedIp;
+                        Thread clientThread = new Thread(delegate() { HandleConnection(tcp, useTls, ipToken); });
                         clientThread.IsBackground = true;
                         clientThread.Start();
                     }
                     catch
                     {
+                        if (!isLoopbackPeer) DecrementIpCount(acceptedIp);
                         Interlocked.Decrement(ref _activeConnections);
                         try { tcp.Close(); } catch { }
                     }
@@ -492,7 +522,21 @@ namespace NexLink.Net
             }
         }
 
-        private void HandleConnection(TcpClient tcp, bool useTls)
+        private void DecrementIpCount(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return;
+            lock (_ipCountLock)
+            {
+                int cur;
+                if (_connectionsPerIp.TryGetValue(ip, out cur))
+                {
+                    if (cur <= 1) _connectionsPerIp.Remove(ip);
+                    else _connectionsPerIp[ip] = cur - 1;
+                }
+            }
+        }
+
+        private void HandleConnection(TcpClient tcp, bool useTls, string trackedIp)
         {
             Stream stream = null;
             string remoteIp = "unknown";
@@ -636,6 +680,7 @@ namespace NexLink.Net
             }
             finally
             {
+                DecrementIpCount(trackedIp);
                 Interlocked.Decrement(ref _activeConnections);
             }
         }

@@ -42,12 +42,25 @@ namespace NexLink.Core
         private ExtendedDisplayService _extended;
 
         private readonly object _stateLock = new object();
-        private readonly Dictionary<string, bool> _sessions = new Dictionary<string, bool>(StringComparer.Ordinal);
+        private sealed class SessionEntry
+        {
+            public bool ReadOnly;
+            public DateTime LastSeenUtc;
+            public DateTime ExpiresUtc;
+        }
+
+        private readonly Dictionary<string, SessionEntry> _sessions = new Dictionary<string, SessionEntry>(StringComparer.Ordinal);
         private readonly Dictionary<string, AuthFailBucket> _authFailures = new Dictionary<string, AuthFailBucket>(StringComparer.OrdinalIgnoreCase);
+        private readonly string _adminToken = GenerateCryptoToken();
+        private int _globalRemoteFails = 0;
+        private DateTime _globalRemoteWindowStartUtc = DateTime.MinValue;
+        private DateTime _globalRemoteLockedUntilUtc = DateTime.MinValue;
+        private static readonly TimeSpan SessionTtl = TimeSpan.FromHours(24);
 
         private class AuthFailBucket
         {
             public int Count;
+            public int StrikeCount;
             public DateTime WindowStartUtc;
             public DateTime LockedUntilUtc;
         }
@@ -85,6 +98,7 @@ namespace NexLink.Core
         private string _lastAutoPhotoSerial = "";
         private int _lastUsbHttpsPort = -1;
         private string _lastUsbReversedSerial = "";
+        private string _httpsCertFingerprint = "";
         private string _teleprompterText = "";
         private int _teleprompterSpeed = 40;
         private bool _teleprompterRunning = false;
@@ -179,6 +193,8 @@ namespace NexLink.Core
         public int HttpPort { get { return _server.HttpPort; } }
         public int HttpsPort { get { return _server.HttpsPort; } }
         public bool HttpsRunning { get { return _server.HttpsRunning; } }
+        public string AdminToken { get { return _adminToken; } }
+        public string DashboardUrl { get { return string.Format("http://127.0.0.1:{0}/desktop?admin={1}", _server.HttpPort, _adminToken); } }
         public string Pin { get { lock (_stateLock) { return _pin; } } }
         public bool PinRequired { get { lock (_stateLock) { return _pinRequired; } } }
         public ScreenStreamer Streamer { get { return _streamer; } }
@@ -242,12 +258,26 @@ namespace NexLink.Core
             System.Security.Cryptography.X509Certificates.X509Certificate2 cert =
                 CertHelper.EnsureSelfSignedCert(_dataDir, ips, out error);
             if (cert == null) return false;
-            return _server.StartHttps(_server.HttpPort + 1, cert, out error);
+            bool started = _server.StartHttps(_server.HttpPort + 1, cert, out error);
+            if (started)
+            {
+                try
+                {
+                    using (var sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(cert.RawData);
+                        _httpsCertFingerprint = BitConverter.ToString(digest).Replace("-", ":");
+                    }
+                }
+                catch { _httpsCertFingerprint = ""; }
+            }
+            return started;
         }
 
         public void DisableHttps()
         {
             _server.StopHttps();
+            _httpsCertFingerprint = "";
         }
 
         public string RotatePin()
@@ -330,11 +360,11 @@ namespace NexLink.Core
                 {
                     rng.GetBytes(buf);
                     uint val = BitConverter.ToUInt32(buf, 0);
-                    string cand = (1000 + (int)(val % 9000)).ToString();
+                    string cand = (100000 + (int)(val % 900000)).ToString();
                     if (cand != avoidPin) return cand;
                 }
             }
-            return avoidPin == "8080" ? "7391" : "8080";
+            return avoidPin == "808142" ? "739154" : "808142";
         }
 
         private static string GenerateCryptoToken()
@@ -371,12 +401,18 @@ namespace NexLink.Core
         {
             retryAfterSec = 0;
             if (string.IsNullOrEmpty(clientIp)) return false;
+            DateTime now = DateTime.UtcNow;
             lock (_authFailures)
             {
-                AuthFailBucket b;
-                if (_authFailures.TryGetValue(clientIp, out b) && b.LockedUntilUtc > DateTime.UtcNow)
+                if (_globalRemoteLockedUntilUtc > now)
                 {
-                    retryAfterSec = Math.Max(1, (int)Math.Ceiling((b.LockedUntilUtc - DateTime.UtcNow).TotalSeconds));
+                    retryAfterSec = Math.Max(1, (int)Math.Ceiling((_globalRemoteLockedUntilUtc - now).TotalSeconds));
+                    return true;
+                }
+                AuthFailBucket b;
+                if (_authFailures.TryGetValue(clientIp, out b) && b.LockedUntilUtc > now)
+                {
+                    retryAfterSec = Math.Max(1, (int)Math.Ceiling((b.LockedUntilUtc - now).TotalSeconds));
                     return true;
                 }
             }
@@ -387,13 +423,25 @@ namespace NexLink.Core
         {
             if (string.IsNullOrEmpty(clientIp)) return 0;
             DateTime now = DateTime.UtcNow;
-            bool justLocked = false;
+            int lockSec = 0;
+            bool globalLocked = false;
             lock (_authFailures)
             {
+                if (_authFailures.Count > 256)
+                {
+                    var staleKeys = new List<string>();
+                    foreach (var kv in _authFailures)
+                    {
+                        if (kv.Value.LockedUntilUtc <= now && (now - kv.Value.WindowStartUtc).TotalMinutes > 30)
+                            staleKeys.Add(kv.Key);
+                    }
+                    foreach (string k in staleKeys) _authFailures.Remove(k);
+                }
+
                 AuthFailBucket b;
                 if (!_authFailures.TryGetValue(clientIp, out b))
                 {
-                    b = new AuthFailBucket { Count = 0, WindowStartUtc = now, LockedUntilUtc = DateTime.MinValue };
+                    b = new AuthFailBucket { Count = 0, StrikeCount = 0, WindowStartUtc = now, LockedUntilUtc = DateTime.MinValue };
                     _authFailures[clientIp] = b;
                 }
                 if ((now - b.WindowStartUtc).TotalSeconds > 120)
@@ -404,17 +452,36 @@ namespace NexLink.Core
                 b.Count++;
                 if (b.Count >= 5)
                 {
-                    b.LockedUntilUtc = now.AddSeconds(60);
+                    b.StrikeCount++;
+                    lockSec = b.StrikeCount == 1 ? 60 : (b.StrikeCount == 2 ? 300 : 1800);
+                    b.LockedUntilUtc = now.AddSeconds(lockSec);
                     b.Count = 0;
-                    justLocked = true;
+                }
+
+                if ((now - _globalRemoteWindowStartUtc).TotalMinutes > 10)
+                {
+                    _globalRemoteWindowStartUtc = now;
+                    _globalRemoteFails = 0;
+                }
+                _globalRemoteFails++;
+                if (_globalRemoteFails >= 30)
+                {
+                    _globalRemoteLockedUntilUtc = now.AddSeconds(300);
+                    _globalRemoteFails = 0;
+                    globalLocked = true;
                 }
             }
-            if (justLocked)
+            if (lockSec > 0)
             {
-                _audit.Add("alert", "Khóa IP tạm 60s (dò PIN)", clientIp);
+                _audit.Add("alert", "Khóa IP tạm " + lockSec + "s (dò PIN)", clientIp);
                 BroadcastAudit();
             }
-            return justLocked ? 60 : 0;
+            if (globalLocked)
+            {
+                _audit.Add("alert", "Tạm khóa xác thực từ xa 300s (quá nhiều lần sai)", clientIp);
+                BroadcastAudit();
+            }
+            return lockSec > 0 ? lockSec : (globalLocked ? 300 : 0);
         }
 
         private void ClearAuthFailure(string clientIp)
@@ -426,21 +493,55 @@ namespace NexLink.Core
             }
         }
 
-        private static string ExtractSessionCookie(HttpRequestData req)
+        private static string ExtractCookieValue(HttpRequestData req, string name)
         {
-            if (req == null || req.Headers == null) return "";
+            if (req == null || req.Headers == null || string.IsNullOrEmpty(name)) return "";
             string cookie;
             if (!req.Headers.TryGetValue("cookie", out cookie) || string.IsNullOrEmpty(cookie)) return "";
+            string prefix = name + "=";
             string[] parts = cookie.Split(';');
             for (int i = 0; i < parts.Length; i++)
             {
                 string kv = parts[i].Trim();
-                if (kv.StartsWith("nexlink_sess=", StringComparison.Ordinal))
+                if (kv.StartsWith(prefix, StringComparison.Ordinal))
                 {
-                    return kv.Substring("nexlink_sess=".Length).Trim();
+                    return kv.Substring(prefix.Length).Trim();
                 }
             }
             return "";
+        }
+
+        private static string ExtractSessionCookie(HttpRequestData req)
+        {
+            return ExtractCookieValue(req, "nexlink_sess");
+        }
+
+        private bool IsAdminLocal(HttpRequestData req)
+        {
+            if (!IsTrueLocal(req)) return false;
+            string adminCookie = ExtractCookieValue(req, "nexlink_admin");
+            return !string.IsNullOrEmpty(adminCookie) && FileTransferManager.FixedTimeEquals(adminCookie, _adminToken);
+        }
+
+        private bool IsAllowedHost(HttpRequestData req)
+        {
+            if (req == null || req.Headers == null) return false;
+            string hostHeader;
+            if (!req.Headers.TryGetValue("host", out hostHeader) || string.IsNullOrEmpty(hostHeader)) return false;
+            Uri hostUri;
+            if (!Uri.TryCreate("http://" + hostHeader.Trim(), UriKind.Absolute, out hostUri)) return false;
+            if (hostUri.IsLoopback) return true;
+            string h = hostUri.Host.Trim('[', ']');
+            if (string.Equals(h, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return true;
+            Uri tunnelUri;
+            if (_tunnel.Running && Uri.TryCreate(_tunnel.PublicUrl, UriKind.Absolute, out tunnelUri) &&
+                string.Equals(h, tunnelUri.Host, StringComparison.OrdinalIgnoreCase)) return true;
+            List<NetAddressOption> lans = NetworkHelper.GetLanAddresses();
+            for (int i = 0; i < lans.Count; i++)
+            {
+                if (string.Equals(h, lans[i].Ip, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
         }
 
         private string DeriveUploadSenderIdentity(HttpRequestData req)
@@ -498,7 +599,33 @@ namespace NexLink.Core
             {
                 return false;
             }
+            Uri hostUri;
+            if (string.IsNullOrEmpty(host) ||
+                !Uri.TryCreate("http://" + host.Trim(), UriKind.Absolute, out hostUri) ||
+                !hostUri.IsLoopback)
+            {
+                return false;
+            }
             return true;
+        }
+
+        private bool TryGetValidSessionLocked(string tok, out SessionEntry entry)
+        {
+            entry = null;
+            if (string.IsNullOrEmpty(tok)) return false;
+            DateTime now = DateTime.UtcNow;
+            if (_sessions.TryGetValue(tok, out entry))
+            {
+                if (entry.ExpiresUtc <= now)
+                {
+                    _sessions.Remove(tok);
+                    entry = null;
+                    return false;
+                }
+                entry.LastSeenUtc = now;
+                return true;
+            }
+            return false;
         }
 
         private bool IsViewerRequest(HttpRequestData req)
@@ -520,8 +647,8 @@ namespace NexLink.Core
             {
                 lock (_stateLock)
                 {
-                    bool isRo;
-                    if (_sessions.TryGetValue(tok, out isRo) && isRo) return true;
+                    SessionEntry entry;
+                    if (TryGetValidSessionLocked(tok, out entry) && entry.ReadOnly) return true;
                 }
             }
             return false;
@@ -529,16 +656,17 @@ namespace NexLink.Core
 
         public bool IsAuthorized(HttpRequestData req)
         {
-            if (IsTrueLocal(req)) return true;
+            if (IsAdminLocal(req)) return true;
             if (IsViewerRequest(req)) return true;
             string tok = ExtractSessionCookie(req);
             lock (_stateLock)
             {
-                if (!string.IsNullOrEmpty(tok) && _sessions.ContainsKey(tok))
+                SessionEntry entry;
+                if (TryGetValidSessionLocked(tok, out entry))
                 {
                     return true;
                 }
-                if (!_pinRequired) return true;
+                if (!_pinRequired && IsAllowedHost(req)) return true;
                 string qPin;
                 if (req.Query.TryGetValue("pin", out qPin) && FileTransferManager.FixedTimeEquals(qPin, _pin))
                 {
@@ -568,11 +696,27 @@ namespace NexLink.Core
                 return true;
             }
 
+            if (path == "/api/health")
+            {
+                maxBodyBytes = 0;
+                return true;
+            }
+
             if (path == "/stream/phone.mjpeg" || path == "/stream/studio.mjpeg")
             {
                 maxBodyBytes = 0;
+                string sIp = GetClientAuditIp(req);
+                int sWait;
+                if (!IsAdminLocal(req) && IsRateLimited(sIp, out sWait))
+                {
+                    rejectResponse = HttpResponseData.Text(429, "Too Many Requests", "text/plain");
+                    return false;
+                }
                 if (!IsAuthorized(req))
                 {
+                    RecordAuthFailure(sIp);
+                    _audit.Add("warn", "Truy cập stream bị từ chối (401)", path + " từ " + sIp);
+                    BroadcastAudit();
                     rejectResponse = HttpResponseData.Text(401, "Unauthorized", "text/plain");
                     return false;
                 }
@@ -588,7 +732,7 @@ namespace NexLink.Core
                 }
                 string authIp = GetClientAuditIp(req);
                 int ra;
-                if (!IsTrueLocal(req) && IsRateLimited(authIp, out ra))
+                if (!IsAdminLocal(req) && IsRateLimited(authIp, out ra))
                 {
                     rejectResponse = HttpResponseData.Json(429, new Dictionary<string, object>
                     {
@@ -613,7 +757,7 @@ namespace NexLink.Core
 
                 string clientIp = GetClientAuditIp(req);
                 int retryAfter;
-                if (!IsTrueLocal(req) && IsRateLimited(clientIp, out retryAfter))
+                if (!IsAdminLocal(req) && IsRateLimited(clientIp, out retryAfter))
                 {
                     rejectResponse = HttpResponseData.Json(429, new Dictionary<string, object>
                     {
@@ -632,7 +776,7 @@ namespace NexLink.Core
                     return false;
                 }
 
-                if (IsViewerRequest(req) && !IsTrueLocal(req) && path != "/api/info")
+                if (IsViewerRequest(req) && !IsAdminLocal(req) && path != "/api/info")
                 {
                     rejectResponse = HttpResponseData.Json(403, new Dictionary<string, object> { { "error", "Read-only viewer cannot modify state" } });
                     return false;
@@ -698,7 +842,35 @@ namespace NexLink.Core
                      ua.IndexOf("Mobile", StringComparison.OrdinalIgnoreCase) >= 0);
                 return ServeWebFile(isMobile ? "mobile.html" : "desktop.html");
             }
-            if (path == "/desktop") return ServeWebFile("desktop.html");
+            if (path == "/api/health" && req.Method == "GET")
+            {
+                return HttpResponseData.Json(200, new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "app", "NexLink" },
+                    { "machineName", Environment.MachineName }
+                });
+            }
+            if (path == "/desktop")
+            {
+                string adminParam;
+                if (req.Query.TryGetValue("admin", out adminParam) &&
+                    IsTrueLocal(req) &&
+                    FileTransferManager.FixedTimeEquals(adminParam, _adminToken))
+                {
+                    var redirect = new HttpResponseData
+                    {
+                        StatusCode = 302,
+                        StatusText = "Found",
+                        ContentType = "text/plain; charset=utf-8",
+                        Body = new byte[0]
+                    };
+                    redirect.ExtraHeaders["Location"] = "/desktop";
+                    redirect.ExtraHeaders["Set-Cookie"] = "nexlink_admin=" + _adminToken + "; HttpOnly; SameSite=Strict; Path=/";
+                    return redirect;
+                }
+                return ServeWebFile("desktop.html");
+            }
             if (path == "/mobile") return ServeWebFile("mobile.html");
             if (path == "/stage") return ServeWebFile("stage.html");
             if (path == "/manifest.json") return ServeWebFile("manifest.json");
@@ -736,25 +908,54 @@ namespace NexLink.Core
                 lock (_stateLock)
                 {
                     bool requestView = string.Equals(mode, "view", StringComparison.OrdinalIgnoreCase);
-                    if (string.IsNullOrEmpty(attempt) && (_pinRequired || _tunnel.Running || requestView))
-                        return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", false }, { "pinRequired", true } });
-                    if (requestView)
+                    if (string.IsNullOrEmpty(attempt))
                     {
-                        ok = readOnly = FileTransferManager.FixedTimeEquals(attempt, _viewerPin);
+                        SessionEntry existingSess;
+                        string cookieTok = ExtractSessionCookie(req);
+                        if (TryGetValidSessionLocked(cookieTok, out existingSess) && existingSess.ReadOnly == requestView)
+                        {
+                            ok = true;
+                            readOnly = existingSess.ReadOnly;
+                            newToken = cookieTok;
+                        }
+                        else if (_pinRequired || _tunnel.Running || requestView)
+                        {
+                            return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", false }, { "pinRequired", true } });
+                        }
                     }
-                    else if ((!_pinRequired && IsTrueLocal(req)) || (!_pinRequired && !_tunnel.Running) || FileTransferManager.FixedTimeEquals(attempt, _pin))
+                    if (!ok)
                     {
-                        ok = true;
+                        if (requestView)
+                        {
+                            ok = readOnly = FileTransferManager.FixedTimeEquals(attempt, _viewerPin);
+                        }
+                        else if ((!_pinRequired && IsAdminLocal(req)) || (!_pinRequired && !_tunnel.Running && IsAllowedHost(req)) || FileTransferManager.FixedTimeEquals(attempt, _pin))
+                        {
+                            ok = true;
+                        }
                     }
                     if (ok)
                     {
-                        bool previousRole;
+                        SessionEntry previousEntry;
                         newToken = ExtractSessionCookie(req);
-                        if (!_sessions.TryGetValue(newToken, out previousRole) || previousRole != readOnly)
+                        if (!TryGetValidSessionLocked(newToken, out previousEntry) || previousEntry.ReadOnly != readOnly)
                         {
                             newToken = GenerateCryptoToken();
-                            if (_sessions.Count >= 64) _sessions.Clear();
-                            _sessions[newToken] = readOnly;
+                            DateTime nowUtc = DateTime.UtcNow;
+                            if (_sessions.Count >= 64)
+                            {
+                                var expired = new List<string>();
+                                string oldestKey = null;
+                                DateTime oldestSeen = DateTime.MaxValue;
+                                foreach (var kv in _sessions)
+                                {
+                                    if (kv.Value.ExpiresUtc <= nowUtc) expired.Add(kv.Key);
+                                    else if (kv.Value.LastSeenUtc < oldestSeen) { oldestSeen = kv.Value.LastSeenUtc; oldestKey = kv.Key; }
+                                }
+                                foreach (string k in expired) _sessions.Remove(k);
+                                if (_sessions.Count >= 64 && oldestKey != null) _sessions.Remove(oldestKey);
+                            }
+                            _sessions[newToken] = new SessionEntry { ReadOnly = readOnly, LastSeenUtc = nowUtc, ExpiresUtc = nowUtc.Add(SessionTtl) };
                         }
                     }
                 }
@@ -786,7 +987,7 @@ namespace NexLink.Core
             if (path.StartsWith("/api/"))
             {
                 // PreCheckHttp enforces same-origin, rate limit, PIN auth, and read-only viewer restrictions before reading request bodies.
-                try { return HandleApiRoute(req, path, IsTrueLocal(req)); }
+                try { return HandleApiRoute(req, path, IsAdminLocal(req)); }
                 catch (IOException) { return ApiError(500, "Không thể ghi dữ liệu. Kiểm tra thư mục và quyền ghi."); }
                 catch (UnauthorizedAccessException) { return ApiError(500, "Không có quyền ghi dữ liệu."); }
                 catch (ArgumentException) { return ApiError(400, "Dữ liệu yêu cầu không hợp lệ."); }
@@ -795,8 +996,45 @@ namespace NexLink.Core
             return HttpResponseData.Text(404, "Not Found", "text/plain");
         }
 
+        // Default-deny policy: any /api/* route not explicitly listed here requires local admin (IsAdminLocal).
+        private static readonly HashSet<string> RemoteControlRoutes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "GET /api/info",
+            "POST /api/settings",
+            "GET /api/files",
+            "POST /api/files/upload",
+            "POST /api/files/upload/init",
+            "GET /api/files/upload/status",
+            "POST /api/files/upload/chunk",
+            "POST /api/files/upload/complete",
+            "GET /api/files/download",
+            "POST /api/snapshot",
+            "GET /api/adb/status",
+            "POST /api/studio/mode",
+            "POST /api/replay/save",
+            "GET /api/deck",
+            "POST /api/ocr/scan",
+            "POST /api/ai/screen-copilot",
+            "POST /api/ai/voice-intent",
+            "POST /api/power/config",
+            "POST /api/power/timer",
+            "POST /api/handoff/open-url",
+            "POST /api/handoff/photo-ocr",
+            "POST /api/display/mode",
+            "GET /api/display/windows",
+            "POST /api/display/pin-window",
+            "POST /api/display/shuttle",
+            "POST /api/display/rescue",
+            "POST /api/display/profile"
+        };
+
         private HttpResponseData HandleApiRoute(HttpRequestData req, string path, bool isLocal)
         {
+            if (!isLocal && !RemoteControlRoutes.Contains(req.Method + " " + path))
+            {
+                return HttpResponseData.Json(403, new Dictionary<string, object> { { "error", "Admin permission required" } });
+            }
+
             if (path == "/api/info" && req.Method == "GET")
             {
                 return HttpResponseData.Json(200, !isLocal && IsViewerRequest(req) ? ViewerStatus() : BuildStatusSnapshot(isLocal));
@@ -907,7 +1145,8 @@ namespace NexLink.Core
                 }
                 catch (Exception ex)
                 {
-                    return HttpResponseData.Json(500, new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } });
+                    _audit.Add("warn", "Lỗi lưu tệp tải lên", ex.GetType().Name);
+                    return HttpResponseData.Json(500, new Dictionary<string, object> { { "ok", false }, { "error", "Không thể lưu tệp. Kiểm tra quyền ghi và dung lượng đĩa." } });
                 }
             }
 
@@ -1768,7 +2007,7 @@ namespace NexLink.Core
             client.AuthEpoch = Interlocked.Read(ref _authEpoch);
             string clientIp = GetClientAuditIp(req);
             int retryAfter;
-            if (!IsTrueLocal(req) && IsRateLimited(clientIp, out retryAfter))
+            if (!IsAdminLocal(req) && IsRateLimited(clientIp, out retryAfter))
             {
                 _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
                 {
@@ -1797,10 +2036,10 @@ namespace NexLink.Core
             }
             ClearAuthFailure(clientIp);
 
-            bool trueLocal = IsTrueLocal(req);
-            client.IsReadOnly = viewer && (!trueLocal || client.Role == "mobile");
+            bool adminLocal = IsAdminLocal(req);
+            client.IsReadOnly = viewer && (!adminLocal || client.Role == "mobile");
             client.IsAuthenticated = true;
-            client.IsAdminLocal = trueLocal && !client.IsReadOnly && client.Role != "mobile";
+            client.IsAdminLocal = adminLocal && !client.IsReadOnly && client.Role != "mobile";
             string origin, authority;
             Uri page;
             client.CanExitApp = client.IsAdminLocal && client.Role == "desktop" && !viewer && !requestView &&
@@ -2479,7 +2718,7 @@ namespace NexLink.Core
 
             byte[] lastSent = null;
             int idleTick = 0;
-            bool streamIsLocal = IsTrueLocal(req);
+            bool streamIsLocal = IsAdminLocal(req);
             long startAuthEpoch = Interlocked.Read(ref _authEpoch);
             long startPanicEpoch = Interlocked.Read(ref _panicEpoch);
             while (_running)
@@ -3152,6 +3391,7 @@ namespace NexLink.Core
             snap["httpPort"] = _server.HttpPort;
             snap["httpsPort"] = _server.HttpsPort;
             snap["httpsRunning"] = _server.HttpsRunning;
+            snap["httpsCertFingerprint"] = _server.HttpsRunning ? _httpsCertFingerprint : "";
             snap["addresses"] = NetworkHelper.GetLanAddresses();
             snap["monitors"] = _streamer.GetMonitors();
             snap["stream"] = new Dictionary<string, object>
@@ -3294,6 +3534,12 @@ namespace NexLink.Core
             }
         }
 
+        private static readonly HashSet<string> AllowedAiKeyCombos = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "MEDIA_PLAY_PAUSE", "VOLUME_UP", "VOLUME_DOWN", "VOLUME_MUTE",
+            "CTRL+C", "CTRL+V", "ALT+TAB", "WIN+D", "WIN+PRINT", "ESC", "ENTER"
+        };
+
         private Dictionary<string, object> ProcessVoiceIntent(string spoken, bool confirmed, WsClient client)
         {
             string raw = (spoken ?? "").Trim();
@@ -3303,10 +3549,12 @@ namespace NexLink.Core
             }
 
             string lower = raw.ToLowerInvariant();
-            if (Regex.IsMatch(lower, @"\b(đừng|không|chớ|khỏi|hủy|huỷ|ngừng|never|don't|do not)\b"))
+            if (Regex.IsMatch(lower, @"^(?:đừng|không|chớ|khỏi|hủy|huỷ|ngừng|never|don't|do not)\b"))
                 return VoiceError("Đã bỏ qua câu phủ định. Không thực hiện lệnh.");
             if (Regex.IsMatch(lower, @"\b(tắt màn hình|tắt máy|khóa máy|khoá máy|ngủ|sleep|shutdown|hẹn)\b"))
             {
+                if (Regex.IsMatch(lower, @"\b(đừng|không|chớ|khỏi|hủy|huỷ|ngừng|never|don't|do not)\b"))
+                    return VoiceError("Đã bỏ qua câu phủ định. Không thực hiện lệnh.");
                 const string actionPattern = @"(?<action>tắt màn hình|khóa máy|khoá máy|ngủ|sleep|tắt máy)";
                 const string minutesPattern = @"(?<mins>[0-9]+)\s*(?:phút|min)";
                 Match cmd = Regex.Match(lower, @"^(?:ra lệnh\s+)?(?:hẹn\s+)?(?:" +
@@ -3354,14 +3602,34 @@ namespace NexLink.Core
             string jsonText = ExtractFirstJsonObject(aiRaw);
             Dictionary<string, object> act = Protocol.ParseJson(jsonText);
             if (act.Count == 0 || (client != null && !IsCurrent(client))) return VoiceError("Phản hồi AI không hợp lệ hoặc phiên đã kết thúc.");
-            string summary = Protocol.GetString(act, "summary", "Đã thực thi lệnh AI");
-            string openUrl = Protocol.GetString(act, "openUrl", "");
-            string pwrAction = Protocol.GetString(act, "powerAction", "");
-            string keyCombo = Protocol.GetString(act, "keyCombo", "");
+            string summary = Protocol.GetString(act, "summary", "Thực thi lệnh AI");
+            string openUrl = Protocol.GetString(act, "openUrl", "").Trim();
+            string pwrAction = Protocol.GetString(act, "powerAction", "").Trim();
+            string keyCombo = Protocol.GetString(act, "keyCombo", "").Trim();
             string typeText = Protocol.GetString(act, "typeText", "");
 
             // Power operations require a literal, confirmed request, never an AI inference.
             if (!string.IsNullOrEmpty(pwrAction)) return VoiceError("Hãy dùng nút nguồn để xác nhận thao tác.");
+            if (!string.IsNullOrEmpty(keyCombo) && !AllowedAiKeyCombos.Contains(keyCombo))
+                return VoiceError("Tổ hợp phím AI đề xuất không nằm trong danh sách an toàn.");
+
+            if (!confirmed)
+            {
+                var parts = new List<string>();
+                if (!string.IsNullOrEmpty(openUrl)) parts.Add("Mở URL: " + openUrl);
+                if (!string.IsNullOrEmpty(keyCombo)) parts.Add("Phím: " + keyCombo);
+                if (!string.IsNullOrEmpty(typeText)) parts.Add("Gõ: " + (typeText.Length > 60 ? typeText.Substring(0, 60) + "..." : typeText));
+                if (parts.Count == 0) return VoiceError("AI không đề xuất thao tác hợp lệ.");
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "mode", "ai_preview" },
+                    { "needsConfirm", true },
+                    { "spoken", raw },
+                    { "summary", summary + " (" + string.Join("; ", parts.ToArray()) + ")" }
+                };
+            }
+
             if (!string.IsNullOrEmpty(openUrl) && !TryOpenSafeUrl(openUrl)) return VoiceError("Không thể mở liên kết.");
             if (!string.IsNullOrEmpty(keyCombo) && !InputInjector.SendKeyCombo(keyCombo)) return VoiceError("Không gửi được phím.");
             if (!string.IsNullOrEmpty(typeText) && !InputInjector.TypeUnicodeText(typeText)) return VoiceError("Không nhập được nội dung.");
@@ -3376,23 +3644,43 @@ namespace NexLink.Core
 
         private string TryQuickVoiceActions(string spoken)
         {
-            string lower = spoken.ToLowerInvariant();
-            List<string> done = new List<string>();
-
-            if (lower.Contains("youtube")) { TryOpenSafeUrl("https://www.youtube.com"); done.Add("Mở YouTube"); }
-            else if (lower.Contains("facebook")) { TryOpenSafeUrl("https://www.facebook.com"); done.Add("Mở Facebook"); }
-            else if (lower.Contains("google")) { TryOpenSafeUrl("https://www.google.com"); done.Add("Mở Google"); }
-
-            if (lower.Contains("tăng âm")) { InputInjector.SendKeyCombo("VOLUME_UP"); done.Add("Tăng âm lượng"); }
-            else if (lower.Contains("giảm âm")) { InputInjector.SendKeyCombo("VOLUME_DOWN"); done.Add("Giảm âm lượng"); }
-            else if (lower.Contains("tạm dừng") || lower.Contains("dừng nhạc") || lower.Contains("phát nhạc")) { InputInjector.SendKeyCombo("MEDIA_PLAY_PAUSE"); done.Add("Play/Pause Media"); }
-            else if (lower.Contains("chụp màn hình"))
+            string lower = spoken.Trim().ToLowerInvariant();
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?mở\s+youtube[.!?]?$"))
+            {
+                TryOpenSafeUrl("https://www.youtube.com");
+                return "Mở YouTube";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?mở\s+facebook[.!?]?$"))
+            {
+                TryOpenSafeUrl("https://www.facebook.com");
+                return "Mở Facebook";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?mở\s+google[.!?]?$"))
+            {
+                TryOpenSafeUrl("https://www.google.com");
+                return "Mở Google";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?tăng âm(?:\s+lượng)?[.!?]?$"))
+            {
+                InputInjector.SendKeyCombo("VOLUME_UP");
+                return "Tăng âm lượng";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?giảm âm(?:\s+lượng)?[.!?]?$"))
+            {
+                InputInjector.SendKeyCombo("VOLUME_DOWN");
+                return "Giảm âm lượng";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?(?:tạm dừng|dừng nhạc|phát nhạc)[.!?]?$"))
+            {
+                InputInjector.SendKeyCombo("MEDIA_PLAY_PAUSE");
+                return "Play/Pause Media";
+            }
+            if (Regex.IsMatch(lower, @"^(?:ra lệnh\s+)?chụp màn hình[.!?]?$"))
             {
                 if (!InputInjector.SendKeyCombo("WIN+PRINTSCREEN")) throw new InvalidOperationException("PrintScreen failed");
-                done.Add("Chụp màn hình PC");
+                return "Chụp màn hình PC";
             }
-
-            return done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
+            return "";
         }
 
         public static string ExtractFirstJsonObject(string raw)

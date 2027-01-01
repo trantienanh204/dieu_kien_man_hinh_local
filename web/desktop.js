@@ -456,9 +456,19 @@
     if (s.httpsRunning) {
       els.btnToggleHttps.textContent = "Tắt HTTPS (:" + s.httpsPort + ")";
       els.btnToggleHttps.classList.add("btn-accent");
+      if (els.httpsHintText) {
+        els.httpsHintText.textContent = s.httpsCertFingerprint
+          ? ("🔒 HTTPS đang bật — SHA-256: " + s.httpsCertFingerprint.slice(0, 29) + "…")
+          : "🔒 HTTPS LAN đang bật.";
+        els.httpsHintText.title = s.httpsCertFingerprint || "";
+      }
     } else {
       els.btnToggleHttps.textContent = "Bật HTTPS LAN";
       els.btnToggleHttps.classList.remove("btn-accent");
+      if (els.httpsHintText) {
+        els.httpsHintText.textContent = "⚠️ Đang chạy HTTP chưa mã hóa. Nên bật HTTPS LAN khi dùng Wi-Fi công cộng / để mở camera.";
+        els.httpsHintText.title = "";
+      }
     }
 
     var stream = s.stream || {};

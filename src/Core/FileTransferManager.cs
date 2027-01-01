@@ -301,6 +301,16 @@ namespace NexLink.Core
                     return false;
                 }
             }
+            catch (IOException)
+            {
+                error = "Không thể kiểm tra dung lượng ổ đĩa.";
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                error = "Không có quyền truy cập thư mục lưu tệp.";
+                return false;
+            }
             catch { }
             return true;
         }
