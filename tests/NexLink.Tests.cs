@@ -162,11 +162,83 @@ namespace NexLink.Tests
 
                 // Voice strict matching & negation
                 Check((string)quickVoice.Invoke(host, new object[] { "tìm tài liệu về Google Sheets" }) == "", "voice-ignores-google-substring");
-                Check(!(bool)((Dictionary<string, object>)procVoice.Invoke(host, new object[] { "đừng tắt máy", true, null }))["ok"], "voice-blocks-leading-negation");
-                Check(!(bool)((Dictionary<string, object>)procVoice.Invoke(host, new object[] { "tôi không muốn tắt máy", true, null }))["ok"], "voice-blocks-negated-power");
+                Check(!(bool)((Dictionary<string, object>)procVoice.Invoke(host, new object[] { "đừng tắt máy", true, "", "ws_a", null }))["ok"], "voice-blocks-leading-negation");
+                Check(!(bool)((Dictionary<string, object>)procVoice.Invoke(host, new object[] { "tôi không muốn tắt máy", true, "", "ws_a", null }))["ok"], "voice-blocks-negated-power");
 
                 // Cert snapshot key present
                 Check(host.BuildStatusSnapshot(true).ContainsKey("httpsCertFingerprint"), "snapshot-cert-fingerprint-present");
+
+                // Every key in AllowedAiKeyCombos resolves in InputInjector (catches WIN+PRINT typos)
+                FieldInfo allowedField = typeof(NexLinkHost).GetField("AllowedAiKeyCombos", BindingFlags.NonPublic | BindingFlags.Static);
+                var allowedCombos = (HashSet<string>)allowedField.GetValue(null);
+                bool allKeysValid = allowedCombos != null && allowedCombos.Count > 0;
+                foreach (string combo in allowedCombos)
+                {
+                    foreach (string part in combo.Split('+'))
+                    {
+                        ushort vk;
+                        if (!InputInjector.TryResolveKey(part.Trim(), out vk))
+                        {
+                            allKeysValid = false;
+                            Console.WriteLine("  Unresolved key token: " + part + " in " + combo);
+                        }
+                    }
+                }
+                Check(allKeysValid, "all-ai-key-combos-resolvable");
+
+                // pendingId: single-use, owner-bound, rejects expired, never re-calls AI on invalid/missing pendingId
+                MethodInfo storePending = typeof(NexLinkHost).GetMethod("StorePendingAi", BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo takePending = typeof(NexLinkHost).GetMethod("TakePendingAi", BindingFlags.NonPublic | BindingFlags.Instance);
+                var sampleAct = new Dictionary<string, object> { { "summary", "test" }, { "keyCombo", "MEDIA_PLAY_PAUSE" } };
+                string pid1 = (string)storePending.Invoke(host, new object[] { "ws_a", sampleAct });
+                Check(takePending.Invoke(host, new object[] { pid1, "ws_b" }) == null, "pending-ai-wrong-owner-rejected");
+                Check(takePending.Invoke(host, new object[] { pid1, "ws_a" }) == null, "pending-ai-consumed-on-invalid-owner");
+
+                string pid2 = (string)storePending.Invoke(host, new object[] { "ws_a", sampleAct });
+                Check(takePending.Invoke(host, new object[] { pid2, "ws_a" }) != null, "pending-ai-valid-owner-taken");
+                Check(takePending.Invoke(host, new object[] { pid2, "ws_a" }) == null, "pending-ai-single-use-enforced");
+
+                string pidExp = (string)storePending.Invoke(host, new object[] { "ws_a", sampleAct });
+                FieldInfo pendingField = typeof(NexLinkHost).GetField("_pendingAi", BindingFlags.NonPublic | BindingFlags.Instance);
+                var pendingDict = (System.Collections.IDictionary)pendingField.GetValue(host);
+                object entryObj = pendingDict[pidExp];
+                entryObj.GetType().GetField("ExpiresUtc").SetValue(entryObj, DateTime.UtcNow.AddSeconds(-1));
+                Check(takePending.Invoke(host, new object[] { pidExp, "ws_a" }) == null, "pending-ai-expired-rejected");
+
+                var missingPidRes = (Dictionary<string, object>)procVoice.Invoke(host, new object[] { "mở notepad", true, "bad_id", "ws_a", null });
+                Check(!(bool)missingPidRes["ok"], "voice-confirm-bad-pending-id-no-ai-rerun");
+
+                var noPidNonPower = (Dictionary<string, object>)procVoice.Invoke(host, new object[] { "mở notepad", true, "", "ws_a", null });
+                Check(!(bool)noPidNonPower["ok"], "voice-confirm-missing-pending-id-no-ai-rerun");
+
+                // Global lockout: valid session stays usable & can reload with pin=""; fake cookie & PIN guess get 429
+                string validCookie = setCookie.Split(';')[0];
+                MethodInfo recFail = typeof(NexLinkHost).GetMethod("RecordAuthFailure", BindingFlags.NonPublic | BindingFlags.Instance);
+                for (int i = 0; i < 30; i++)
+                {
+                    recFail.Invoke(host, new object[] { "10.0.0." + i });
+                }
+
+                object[] glApiValid = new object[] { MkReq("GET", "/api/info", "192.168.1.50", "192.168.1.1:39881", null, validCookie, true), 0, null };
+                Check((bool)preCheck.Invoke(host, glApiValid), "global-lockout-valid-session-api-allowed");
+
+                object[] glStreamValid = new object[] { MkReq("GET", "/stream/phone.mjpeg", "192.168.1.50", "192.168.1.1:39881", null, validCookie, true), 0, null };
+                Check((bool)preCheck.Invoke(host, glStreamValid), "global-lockout-valid-session-stream-allowed");
+
+                var glReloadPre = MkReq("POST", "/api/auth", "192.168.1.50", "192.168.1.1:39881", null, validCookie, true);
+                glReloadPre.Body = Encoding.UTF8.GetBytes("{\"pin\":\"\"}");
+                object[] glReloadArgs = new object[] { glReloadPre, 0, null };
+                Check((bool)preCheck.Invoke(host, glReloadArgs), "global-lockout-valid-cookie-auth-precheck-allowed");
+                var glReloadResp = (HttpResponseData)handleHttp.Invoke(host, new object[] { glReloadPre });
+                Check(glReloadResp.StatusCode == 200 && Encoding.UTF8.GetString(glReloadResp.Body).Contains("\"ok\":true"), "global-lockout-valid-cookie-reload-ok");
+
+                var glGuess = MkReq("POST", "/api/auth", "192.168.1.50", "192.168.1.1:39881", null, validCookie, true);
+                glGuess.Body = Encoding.UTF8.GetBytes("{\"pin\":\"999999\"}");
+                var glGuessResp = (HttpResponseData)handleHttp.Invoke(host, new object[] { glGuess });
+                Check(glGuessResp.StatusCode == 429, "global-lockout-pin-guess-with-valid-cookie-429");
+
+                object[] glFakeCookie = new object[] { MkReq("GET", "/api/info", "192.168.1.50", "192.168.1.1:39881", null, "nexlink_sess=deadbeef", true), 0, null };
+                Check(!(bool)preCheck.Invoke(host, glFakeCookie) && ((HttpResponseData)glFakeCookie[2]).StatusCode == 429, "global-lockout-fake-cookie-429");
 
                 host.Stop();
             }

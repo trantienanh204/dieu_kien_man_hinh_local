@@ -49,8 +49,19 @@ namespace NexLink.Core
             public DateTime ExpiresUtc;
         }
 
+        private sealed class PendingAiAction
+        {
+            public string Owner;
+            public long AuthEpoch;
+            public DateTime ExpiresUtc;
+            public Dictionary<string, object> Action;
+        }
+
         private readonly Dictionary<string, SessionEntry> _sessions = new Dictionary<string, SessionEntry>(StringComparer.Ordinal);
         private readonly Dictionary<string, AuthFailBucket> _authFailures = new Dictionary<string, AuthFailBucket>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _pendingAiLock = new object();
+        private readonly Dictionary<string, PendingAiAction> _pendingAi = new Dictionary<string, PendingAiAction>(StringComparer.Ordinal);
+        private static readonly TimeSpan PendingAiTtl = TimeSpan.FromSeconds(60);
         private readonly string _adminToken = GenerateCryptoToken();
         private int _globalRemoteFails = 0;
         private DateTime _globalRemoteWindowStartUtc = DateTime.MinValue;
@@ -516,6 +527,17 @@ namespace NexLink.Core
             return ExtractCookieValue(req, "nexlink_sess");
         }
 
+        private bool HasValidSession(HttpRequestData req)
+        {
+            string tok = ExtractSessionCookie(req);
+            if (string.IsNullOrEmpty(tok)) return false;
+            lock (_stateLock)
+            {
+                SessionEntry entry;
+                return TryGetValidSessionLocked(tok, out entry);
+            }
+        }
+
         private bool IsAdminLocal(HttpRequestData req)
         {
             if (!IsTrueLocal(req)) return false;
@@ -707,7 +729,7 @@ namespace NexLink.Core
                 maxBodyBytes = 0;
                 string sIp = GetClientAuditIp(req);
                 int sWait;
-                if (!IsAdminLocal(req) && IsRateLimited(sIp, out sWait))
+                if (!IsAdminLocal(req) && !HasValidSession(req) && IsRateLimited(sIp, out sWait))
                 {
                     rejectResponse = HttpResponseData.Text(429, "Too Many Requests", "text/plain");
                     return false;
@@ -732,7 +754,8 @@ namespace NexLink.Core
                 }
                 string authIp = GetClientAuditIp(req);
                 int ra;
-                if (!IsAdminLocal(req) && IsRateLimited(authIp, out ra))
+                // Allow cookie-bearing requests to reach HandleHttp so pin="" reload can bypass lockout after parsing attempt.
+                if (!IsAdminLocal(req) && !HasValidSession(req) && IsRateLimited(authIp, out ra))
                 {
                     rejectResponse = HttpResponseData.Json(429, new Dictionary<string, object>
                     {
@@ -757,7 +780,7 @@ namespace NexLink.Core
 
                 string clientIp = GetClientAuditIp(req);
                 int retryAfter;
-                if (!IsAdminLocal(req) && IsRateLimited(clientIp, out retryAfter))
+                if (!IsAdminLocal(req) && !HasValidSession(req) && IsRateLimited(clientIp, out retryAfter))
                 {
                     rejectResponse = HttpResponseData.Json(429, new Dictionary<string, object>
                     {
@@ -887,8 +910,12 @@ namespace NexLink.Core
                 }
 
                 string clientIp = GetClientAuditIp(req);
+                Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
+                string attempt = Protocol.GetString(body, "pin", "");
+                string mode = Protocol.GetString(body, "mode", "");
+                bool cookieOnly = string.IsNullOrEmpty(attempt) && HasValidSession(req);
                 int retryAfter;
-                if (IsRateLimited(clientIp, out retryAfter))
+                if (!cookieOnly && IsRateLimited(clientIp, out retryAfter))
                 {
                     return HttpResponseData.Json(429, new Dictionary<string, object>
                     {
@@ -898,10 +925,6 @@ namespace NexLink.Core
                         { "error", "Nhập sai quá nhiều lần. Thử lại sau " + retryAfter + " giây." }
                     });
                 }
-
-                Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
-                string attempt = Protocol.GetString(body, "pin", "");
-                string mode = Protocol.GetString(body, "mode", "");
                 bool ok = false;
                 bool readOnly = false;
                 string newToken = "";
@@ -1652,7 +1675,9 @@ namespace NexLink.Core
             {
                 Dictionary<string, object> body = Protocol.ParseJson(Encoding.UTF8.GetString(req.Body));
                 string spoken = Protocol.GetString(body, "text", "");
-                Dictionary<string, object> res = RunVoiceIntent(spoken, IsConfirmed(body), null);
+                string pendingId = Protocol.GetString(body, "pendingId", "");
+                string ownerKey = "http_" + DeriveUploadSenderIdentity(req);
+                Dictionary<string, object> res = RunVoiceIntent(spoken, IsConfirmed(body), pendingId, ownerKey, null);
                 return HttpResponseData.Json(200, res);
             }
 
@@ -2007,7 +2032,7 @@ namespace NexLink.Core
             client.AuthEpoch = Interlocked.Read(ref _authEpoch);
             string clientIp = GetClientAuditIp(req);
             int retryAfter;
-            if (!IsAdminLocal(req) && IsRateLimited(clientIp, out retryAfter))
+            if (!IsAdminLocal(req) && !HasValidSession(req) && IsRateLimited(clientIp, out retryAfter))
             {
                 _server.SendText(client, Protocol.ToJson(new Dictionary<string, object>
                 {
@@ -2486,7 +2511,9 @@ namespace NexLink.Core
             if (type == "voice_intent")
             {
                 string spoken = Protocol.GetString(msg, "text", "");
-                QueueResult(client, "voice_intent_result", () => RunVoiceIntent(spoken, IsConfirmed(msg), client));
+                string pendingId = Protocol.GetString(msg, "pendingId", "");
+                string ownerKey = "ws_" + client.Id;
+                QueueResult(client, "voice_intent_result", () => RunVoiceIntent(spoken, IsConfirmed(msg), pendingId, ownerKey, client));
                 return;
             }
 
@@ -2669,6 +2696,7 @@ namespace NexLink.Core
 
         private void HandleWsDisconnected(WsClient client)
         {
+            ClearPendingAiForOwner("ws_" + client.Id);
             _laser.HideLaser(client.Id);
             try { InputInjector.ReleaseAllKeys(client.HeldKeys); } catch { }
             try { InputInjector.ReleaseAllMouseButtons(client.HeldMouseButtons); } catch { }
@@ -3524,9 +3552,9 @@ namespace NexLink.Core
             return new Dictionary<string, object> { { "ok", false }, { "summary", message } };
         }
 
-        private Dictionary<string, object> RunVoiceIntent(string spoken, bool confirmed, WsClient client)
+        private Dictionary<string, object> RunVoiceIntent(string spoken, bool confirmed, string pendingId, string ownerKey, WsClient client)
         {
-            try { return ProcessVoiceIntent(spoken, confirmed, client); }
+            try { return ProcessVoiceIntent(spoken, confirmed, pendingId, ownerKey, client); }
             catch (Exception ex)
             {
                 _audit.Add("warn", "Không thể thực hiện lệnh thoại", ex.GetType().Name);
@@ -3534,14 +3562,83 @@ namespace NexLink.Core
             }
         }
 
+        private string StorePendingAi(string ownerKey, Dictionary<string, object> action)
+        {
+            DateTime now = DateTime.UtcNow;
+            string id = Guid.NewGuid().ToString("N");
+            lock (_pendingAiLock)
+            {
+                if (_pendingAi.Count >= 32)
+                {
+                    var expired = new List<string>();
+                    string oldestKey = null;
+                    DateTime oldestExp = DateTime.MaxValue;
+                    foreach (var kv in _pendingAi)
+                    {
+                        if (kv.Value.ExpiresUtc <= now) expired.Add(kv.Key);
+                        else if (kv.Value.ExpiresUtc < oldestExp) { oldestExp = kv.Value.ExpiresUtc; oldestKey = kv.Key; }
+                    }
+                    foreach (string k in expired) _pendingAi.Remove(k);
+                    if (_pendingAi.Count >= 32 && oldestKey != null) _pendingAi.Remove(oldestKey);
+                }
+                _pendingAi[id] = new PendingAiAction
+                {
+                    Owner = ownerKey ?? "",
+                    AuthEpoch = Interlocked.Read(ref _authEpoch),
+                    ExpiresUtc = now.Add(PendingAiTtl),
+                    Action = new Dictionary<string, object>(action)
+                };
+            }
+            return id;
+        }
+
+        private Dictionary<string, object> TakePendingAi(string pendingId, string ownerKey)
+        {
+            if (string.IsNullOrEmpty(pendingId)) return null;
+            DateTime now = DateTime.UtcNow;
+            long currentEpoch = Interlocked.Read(ref _authEpoch);
+            lock (_pendingAiLock)
+            {
+                PendingAiAction item;
+                if (!_pendingAi.TryGetValue(pendingId, out item)) return null;
+                _pendingAi.Remove(pendingId);
+                if (item.ExpiresUtc <= now) return null;
+                if (item.AuthEpoch != currentEpoch) return null;
+                if (!string.Equals(item.Owner, ownerKey ?? "", StringComparison.Ordinal)) return null;
+                return item.Action;
+            }
+        }
+
+        private void ClearPendingAiForOwner(string ownerKey)
+        {
+            if (string.IsNullOrEmpty(ownerKey)) return;
+            lock (_pendingAiLock)
+            {
+                var toRemove = new List<string>();
+                foreach (var kv in _pendingAi)
+                {
+                    if (string.Equals(kv.Value.Owner, ownerKey, StringComparison.Ordinal)) toRemove.Add(kv.Key);
+                }
+                foreach (string k in toRemove) _pendingAi.Remove(k);
+            }
+        }
+
         private static readonly HashSet<string> AllowedAiKeyCombos = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "MEDIA_PLAY_PAUSE", "VOLUME_UP", "VOLUME_DOWN", "VOLUME_MUTE",
-            "CTRL+C", "CTRL+V", "ALT+TAB", "WIN+D", "WIN+PRINT", "ESC", "ENTER"
+            "CTRL+C", "CTRL+V", "ALT+TAB", "WIN+D", "WIN+PRINTSCREEN", "ESC", "ENTER"
         };
 
-        private Dictionary<string, object> ProcessVoiceIntent(string spoken, bool confirmed, WsClient client)
+        private Dictionary<string, object> ProcessVoiceIntent(string spoken, bool confirmed, string pendingId, string ownerKey, WsClient client)
         {
+            if (confirmed && !string.IsNullOrEmpty(pendingId))
+            {
+                Dictionary<string, object> stored = TakePendingAi(pendingId, ownerKey);
+                if (stored == null || (client != null && !IsCurrent(client)))
+                    return VoiceError("Lệnh AI đã hết hạn hoặc không hợp lệ. Vui lòng nói lại.");
+                return ExecuteValidatedAiAction(stored);
+            }
+
             string raw = (spoken ?? "").Trim();
             if (string.IsNullOrEmpty(raw))
             {
@@ -3587,6 +3684,11 @@ namespace NexLink.Core
                 };
             }
 
+            if (confirmed)
+            {
+                return VoiceError("Thiếu mã xác nhận lệnh AI. Vui lòng nói lại.");
+            }
+
             string aiErr;
             string aiRaw = OcrAiService.ParseVoiceIntentActions(raw, out aiErr);
             if (!string.IsNullOrEmpty(aiErr) || string.IsNullOrEmpty(aiRaw))
@@ -3613,23 +3715,35 @@ namespace NexLink.Core
             if (!string.IsNullOrEmpty(keyCombo) && !AllowedAiKeyCombos.Contains(keyCombo))
                 return VoiceError("Tổ hợp phím AI đề xuất không nằm trong danh sách an toàn.");
 
-            if (!confirmed)
-            {
-                var parts = new List<string>();
-                if (!string.IsNullOrEmpty(openUrl)) parts.Add("Mở URL: " + openUrl);
-                if (!string.IsNullOrEmpty(keyCombo)) parts.Add("Phím: " + keyCombo);
-                if (!string.IsNullOrEmpty(typeText)) parts.Add("Gõ: " + (typeText.Length > 60 ? typeText.Substring(0, 60) + "..." : typeText));
-                if (parts.Count == 0) return VoiceError("AI không đề xuất thao tác hợp lệ.");
-                return new Dictionary<string, object>
-                {
-                    { "ok", true },
-                    { "mode", "ai_preview" },
-                    { "needsConfirm", true },
-                    { "spoken", raw },
-                    { "summary", summary + " (" + string.Join("; ", parts.ToArray()) + ")" }
-                };
-            }
+            var parts = new List<string>();
+            if (!string.IsNullOrEmpty(openUrl)) parts.Add("Mở URL: " + openUrl);
+            if (!string.IsNullOrEmpty(keyCombo)) parts.Add("Phím: " + keyCombo);
+            if (!string.IsNullOrEmpty(typeText)) parts.Add("Gõ: " + typeText);
+            if (parts.Count == 0) return VoiceError("AI không đề xuất thao tác hợp lệ.");
 
+            string newPendingId = StorePendingAi(ownerKey, act);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "mode", "ai_preview" },
+                { "needsConfirm", true },
+                { "pendingId", newPendingId },
+                { "spoken", raw },
+                { "summary", summary + " (" + string.Join("; ", parts.ToArray()) + ")" }
+            };
+        }
+
+        private Dictionary<string, object> ExecuteValidatedAiAction(Dictionary<string, object> act)
+        {
+            string summary = Protocol.GetString(act, "summary", "Đã thực thi lệnh AI");
+            string openUrl = Protocol.GetString(act, "openUrl", "").Trim();
+            string pwrAction = Protocol.GetString(act, "powerAction", "").Trim();
+            string keyCombo = Protocol.GetString(act, "keyCombo", "").Trim();
+            string typeText = Protocol.GetString(act, "typeText", "");
+
+            if (!string.IsNullOrEmpty(pwrAction)) return VoiceError("Hãy dùng nút nguồn để xác nhận thao tác.");
+            if (!string.IsNullOrEmpty(keyCombo) && !AllowedAiKeyCombos.Contains(keyCombo))
+                return VoiceError("Tổ hợp phím AI đề xuất không nằm trong danh sách an toàn.");
             if (!string.IsNullOrEmpty(openUrl) && !TryOpenSafeUrl(openUrl)) return VoiceError("Không thể mở liên kết.");
             if (!string.IsNullOrEmpty(keyCombo) && !InputInjector.SendKeyCombo(keyCombo)) return VoiceError("Không gửi được phím.");
             if (!string.IsNullOrEmpty(typeText) && !InputInjector.TypeUnicodeText(typeText)) return VoiceError("Không nhập được nội dung.");

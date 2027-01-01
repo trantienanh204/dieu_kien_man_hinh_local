@@ -391,9 +391,9 @@
           }
           if (els.aiCopilotResult) els.aiCopilotResult.value = msg.answer || msg.ocr || "";
         } else if (msg.type === "voice_intent_result") {
-          if (msg.needsConfirm && msg.spoken) {
+          if (msg.needsConfirm && msg.pendingId) {
             if (confirm("Xác nhận thực hiện lệnh AI?\n" + (msg.summary || ""))) {
-              sendAction({ type: "voice_intent", text: msg.spoken, confirmed: true });
+              sendAction({ type: "voice_intent", text: msg.spoken || "", pendingId: msg.pendingId, confirmed: true });
             } else {
               toast("Đã hủy lệnh AI.");
             }

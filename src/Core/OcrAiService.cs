@@ -216,7 +216,7 @@ namespace NexLink.Core
                 "Bạn là bộ điều phối lệnh Laptop Windows. Chỉ trả về duy nhất 1 JSON object dạng:\n" +
                 "{\"summary\":\"mô tả ngắn tiếng Việt\",\"openUrl\":\"\",\"powerAction\":\"\",\"powerMinutes\":0,\"keyCombo\":\"\",\"typeText\":\"\"}\n" +
                 "- powerAction chỉ nhận: monitor_off, lock, sleep, shutdown, hoặc chuỗi rỗng.\n" +
-                "- keyCombo chỉ nhận: MEDIA_PLAY_PAUSE, VOLUME_UP, VOLUME_DOWN, VOLUME_MUTE, CTRL+C, CTRL+V, ALT+TAB, WIN+D, WIN+PRINT, ESC, ENTER, hoặc chuỗi rỗng.\n" +
+                "- keyCombo chỉ nhận: MEDIA_PLAY_PAUSE, VOLUME_UP, VOLUME_DOWN, VOLUME_MUTE, CTRL+C, CTRL+V, ALT+TAB, WIN+D, WIN+PRINTSCREEN, ESC, ENTER, hoặc chuỗi rỗng.\n" +
                 "- Nếu yêu cầu mở YouTube/Facebook/Google/Zalo mà không có link cụ thể, điền openUrl tương ứng https://...";
             return AskOllama(model, sysPrompt, "Câu lệnh người dùng: " + (spoken ?? ""), out err);
         }
