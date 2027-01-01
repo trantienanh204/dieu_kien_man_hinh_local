@@ -509,7 +509,7 @@ namespace NexLink.Core
                 string qPin;
                 lock (_stateLock)
                 {
-                    if (req.Query.TryGetValue("pin", out qPin) && string.Equals(qPin, _viewerPin, StringComparison.Ordinal))
+                    if (req.Query.TryGetValue("pin", out qPin) && FileTransferManager.FixedTimeEquals(qPin, _viewerPin))
                     {
                         return true;
                     }
@@ -540,12 +540,12 @@ namespace NexLink.Core
                 }
                 if (!_pinRequired) return true;
                 string qPin;
-                if (req.Query.TryGetValue("pin", out qPin) && string.Equals(qPin, _pin, StringComparison.Ordinal))
+                if (req.Query.TryGetValue("pin", out qPin) && FileTransferManager.FixedTimeEquals(qPin, _pin))
                 {
                     return true;
                 }
                 string hPin;
-                if (req.Headers.TryGetValue("x-nexlink-pin", out hPin) && string.Equals(hPin, _pin, StringComparison.Ordinal))
+                if (req.Headers.TryGetValue("x-nexlink-pin", out hPin) && FileTransferManager.FixedTimeEquals(hPin, _pin))
                 {
                     return true;
                 }
@@ -740,9 +740,9 @@ namespace NexLink.Core
                         return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", false }, { "pinRequired", true } });
                     if (requestView)
                     {
-                        ok = readOnly = string.Equals(attempt, _viewerPin, StringComparison.Ordinal);
+                        ok = readOnly = FileTransferManager.FixedTimeEquals(attempt, _viewerPin);
                     }
-                    else if ((!_pinRequired && IsTrueLocal(req)) || (!_pinRequired && !_tunnel.Running) || string.Equals(attempt, _pin, StringComparison.Ordinal))
+                    else if ((!_pinRequired && IsTrueLocal(req)) || (!_pinRequired && !_tunnel.Running) || FileTransferManager.FixedTimeEquals(attempt, _pin))
                     {
                         ok = true;
                     }
@@ -774,40 +774,18 @@ namespace NexLink.Core
                 HttpResponseData authResp = HttpResponseData.Json(ok ? 200 : 401, res);
                 if (ok && !string.IsNullOrEmpty(newToken))
                 {
-                    authResp.ExtraHeaders["Set-Cookie"] = "nexlink_sess=" + newToken + "; HttpOnly; SameSite=Strict; Path=/";
+                    string xfProto;
+                    bool isSecure = req.IsHttps ||
+                        (req.Headers.TryGetValue("x-forwarded-proto", out xfProto) && string.Equals(xfProto, "https", StringComparison.OrdinalIgnoreCase)) ||
+                        req.Headers.ContainsKey("cf-ray");
+                    authResp.ExtraHeaders["Set-Cookie"] = "nexlink_sess=" + newToken + "; HttpOnly; SameSite=Strict; Path=/" + (isSecure ? "; Secure" : "");
                 }
                 return authResp;
             }
 
             if (path.StartsWith("/api/"))
             {
-                if (!HttpWebSocketServer.IsSameOriginRequest(req))
-                {
-                    _audit.Add("alert", "Chặn Cross-Origin (403)", path + " từ " + GetClientAuditIp(req));
-                    BroadcastAudit();
-                    return HttpResponseData.Json(403, new Dictionary<string, object> { { "error", "Cross-origin request forbidden" } });
-                }
-
-                string clientIp = GetClientAuditIp(req);
-                int retryAfter;
-                if (!IsTrueLocal(req) && IsRateLimited(clientIp, out retryAfter))
-                {
-                    return HttpResponseData.Json(429, new Dictionary<string, object> { { "error", "Too many failed attempts" }, { "retryAfterSec", retryAfter } });
-                }
-
-                if (!IsAuthorized(req))
-                {
-                    RecordAuthFailure(clientIp);
-                    _audit.Add("warn", "Truy cập bị từ chối (401)", path + " từ " + clientIp);
-                    BroadcastAudit();
-                    Dictionary<string, object> err = new Dictionary<string, object>();
-                    err["error"] = "Invalid or missing PIN";
-                    return HttpResponseData.Json(401, err);
-                }
-                if (IsViewerRequest(req) && !IsTrueLocal(req) && path != "/api/info")
-                {
-                    return HttpResponseData.Json(403, new Dictionary<string, object> { { "error", "Read-only viewer cannot modify state" } });
-                }
+                // PreCheckHttp enforces same-origin, rate limit, PIN auth, and read-only viewer restrictions before reading request bodies.
                 try { return HandleApiRoute(req, path, IsTrueLocal(req)); }
                 catch (IOException) { return ApiError(500, "Không thể ghi dữ liệu. Kiểm tra thư mục và quyền ghi."); }
                 catch (UnauthorizedAccessException) { return ApiError(500, "Không có quyền ghi dữ liệu."); }
@@ -1039,7 +1017,7 @@ namespace NexLink.Core
                 return HttpResponseData.Text(404, "File not found", "text/plain");
             }
 
-            if (path == "/api/files" && req.Method == "DELETE")
+            if (path == "/api/files" && req.Method == "DELETE" && isLocal)
             {
                 string fileName = "";
                 string bucket = "received";

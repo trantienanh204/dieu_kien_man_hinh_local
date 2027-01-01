@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using NexLink.Core;
 
@@ -93,6 +94,9 @@ namespace NexLink.Ui
             try { Process.Start(url); } catch { }
         }
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
         private static Icon CreateBrandIcon()
         {
             using (Bitmap bmp = new Bitmap(32, 32))
@@ -112,7 +116,18 @@ namespace NexLink.Ui
                         g.DrawLine(p, 22, 16, 25, 13);
                     }
                 }
-                return Icon.FromHandle(bmp.GetHicon());
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (Icon temp = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
             }
         }
     }

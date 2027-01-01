@@ -61,27 +61,42 @@ namespace NexLink.Core
 
             Thread t = new Thread(delegate()
             {
+                string toolsDir = Path.Combine(_baseDir, "tools");
+                string target = Path.Combine(toolsDir, "cloudflared.exe");
+                string tempTarget = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-                    string toolsDir = Path.Combine(_baseDir, "tools");
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                     Directory.CreateDirectory(toolsDir);
-                    string target = Path.Combine(toolsDir, "cloudflared.exe");
                     string url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
 
                     using (WebClient wc = new WebClient())
                     {
                         wc.Headers[HttpRequestHeader.UserAgent] = "NexLinkStudio/1.0";
-                        wc.DownloadFile(url, target);
+                        wc.DownloadFile(url, tempTarget);
                     }
-                    _statusMessage = "Đã cài cloudflared.exe! Bấm 'Mở Tunnel Từ Xa' để lấy link.";
+
+                    string sigErr;
+                    if (!VerifyCloudflareSignature(tempTarget, out sigErr))
+                    {
+                        _hasError = true;
+                        _statusMessage = "Từ chối cài cloudflared.exe: " + sigErr;
+                        return;
+                    }
+
+                    if (File.Exists(target)) File.Replace(tempTarget, target, null);
+                    else File.Move(tempTarget, target);
+                    _hasError = false;
+                    _statusMessage = "Đã cài & xác minh cloudflared.exe! Bấm 'Mở Tunnel Từ Xa' để lấy link.";
                 }
                 catch (Exception ex)
                 {
+                    _hasError = true;
                     _statusMessage = "Lỗi tải cloudflared: " + ex.Message;
                 }
                 finally
                 {
+                    try { if (File.Exists(tempTarget)) File.Delete(tempTarget); } catch { }
                     _installing = false;
                     if (onUpdate != null) onUpdate(Running, PublicUrl, _statusMessage);
                 }
@@ -89,6 +104,38 @@ namespace NexLink.Core
             t.IsBackground = true;
             t.Start();
             return true;
+        }
+
+        private static bool VerifyCloudflareSignature(string filePath, out string error)
+        {
+            error = "";
+            string escaped = filePath.Replace("'", "''");
+            string script =
+                "$ErrorActionPreference='Stop';" +
+                "$sig=Get-AuthenticodeSignature -LiteralPath '" + escaped + "';" +
+                "if($sig.Status -ne 'Valid'){Write-Output ('STATUS:'+$sig.Status);exit 2};" +
+                "$subj='';if($sig.SignerCertificate){$subj=$sig.SignerCertificate.Subject};" +
+                "if($subj -notmatch 'Cloudflare'){Write-Output ('SIGNER:'+$subj);exit 3};" +
+                "Write-Output 'OK'";
+            string output;
+            if (ProcessRunner.TryRun("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"" + script.Replace("\"", "\\\"") + "\"", 15000, out output))
+            {
+                return output != null && output.IndexOf("OK", StringComparison.Ordinal) >= 0;
+            }
+            string trimmed = (output ?? "").Trim();
+            if (trimmed.StartsWith("STATUS:", StringComparison.Ordinal))
+            {
+                error = "chữ ký số không hợp lệ (" + trimmed.Substring(7).Trim() + ").";
+            }
+            else if (trimmed.StartsWith("SIGNER:", StringComparison.Ordinal))
+            {
+                error = "chứng chỉ ký không thuộc Cloudflare.";
+            }
+            else
+            {
+                error = string.IsNullOrEmpty(trimmed) ? "không thể xác minh chữ ký số." : trimmed;
+            }
+            return false;
         }
 
         public bool StartTunnel(int localPort, TunnelStatusCallback onUpdate)

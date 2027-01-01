@@ -210,7 +210,7 @@ namespace NexLink.Core
             {
                 try
                 {
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                     string apiJson;
                     using (WebClient wc = new WebClient())
                     {

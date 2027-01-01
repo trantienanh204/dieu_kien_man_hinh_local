@@ -77,6 +77,7 @@ Write-Host "Building standalone Windows App: NexLink.exe..."
     /reference:System.Web.Extensions.dll `
     /reference:System.IO.Compression.dll `
     /reference:System.IO.Compression.FileSystem.dll `
+    /reference:System.Security.dll `
     $resArgs $srcFiles
 
 if ($LASTEXITCODE -ne 0) {
@@ -103,6 +104,7 @@ if (Test-Path $testSrc) {
         /reference:System.Web.Extensions.dll `
         /reference:System.IO.Compression.dll `
         /reference:System.IO.Compression.FileSystem.dll `
+        /reference:System.Security.dll `
         $resArgs $libSrc $testSrc
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed for NexLink.Tests.exe"

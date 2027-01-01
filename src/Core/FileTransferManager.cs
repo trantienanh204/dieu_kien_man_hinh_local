@@ -464,7 +464,7 @@ namespace NexLink.Core
             return BitConverter.ToString(buf).Replace("-", "").ToLowerInvariant();
         }
 
-        private static bool FixedTimeEquals(string a, string b)
+        internal static bool FixedTimeEquals(string a, string b)
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             byte[] ba = Encoding.UTF8.GetBytes(a.Trim());

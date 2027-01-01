@@ -29,9 +29,6 @@ namespace NexLink.Core
 
                     string desc = (nic.Description ?? "").ToLowerInvariant();
                     string name = nic.Name ?? "";
-                    if (desc.Contains("virtual") && !desc.Contains("wi-fi") && !desc.Contains("direct"))
-                    {
-                    }
 
                     IPInterfaceProperties props = nic.GetIPProperties();
                     UnicastIPAddressInformationCollection addrs = props.UnicastAddresses;

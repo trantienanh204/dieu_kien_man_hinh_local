@@ -54,6 +54,7 @@ namespace NexLink.Net
         public byte[] Body { get; set; }
         public string RemoteIp { get; set; }
         public bool IsLocal { get; set; }
+        public bool IsHttps { get; set; }
         internal Socket Connection { get; set; }
         public bool PeerClosed()
         {
@@ -507,7 +508,7 @@ namespace NexLink.Net
                 {
                     SslStream ssl = new SslStream(netStream, false);
                     ssl.ReadTimeout = HEADER_STEP_READ_TIMEOUT_MS;
-                    ssl.AuthenticateAsServer(_tlsCert, false, SslProtocols.Tls12 | SslProtocols.Tls11 | SslProtocols.Tls, false);
+                    ssl.AuthenticateAsServer(_tlsCert, false, SslProtocols.Tls12, false);
                     stream = ssl;
                 }
                 else
@@ -515,7 +516,7 @@ namespace NexLink.Net
                     stream = netStream;
                 }
 
-                HttpRequestData req = ReadHttpHeaders(stream, remoteIp, headerTimer, HEADER_TOTAL_TIMEOUT_MS);
+                HttpRequestData req = ReadHttpHeaders(ref stream, remoteIp, useTls, headerTimer, HEADER_TOTAL_TIMEOUT_MS);
                 if (req == null)
                 {
                     tcp.Close();
@@ -945,11 +946,58 @@ namespace NexLink.Net
             }
         }
 
-        private static HttpRequestData ReadHttpHeaders(Stream stream, string remoteIp, Stopwatch headerTimer, int maxTotalMs)
+        private sealed class PrefixedStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly byte[] _prefix;
+            private int _pos;
+
+            public PrefixedStream(Stream inner, byte[] prefix, int offset, int count)
+            {
+                _inner = inner;
+                _prefix = new byte[count];
+                Buffer.BlockCopy(prefix, offset, _prefix, 0, count);
+            }
+
+            public override bool CanRead { get { return _inner.CanRead; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return _inner.CanWrite; } }
+            public override bool CanTimeout { get { return _inner.CanTimeout; } }
+            public override int ReadTimeout { get { return _inner.ReadTimeout; } set { _inner.ReadTimeout = value; } }
+            public override int WriteTimeout { get { return _inner.WriteTimeout; } set { _inner.WriteTimeout = value; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { _inner.Flush(); }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { _inner.Write(buffer, offset, count); }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_pos < _prefix.Length)
+                {
+                    int take = Math.Min(count, _prefix.Length - _pos);
+                    Buffer.BlockCopy(_prefix, _pos, buffer, offset, take);
+                    _pos += take;
+                    return take;
+                }
+                return _inner.Read(buffer, offset, count);
+            }
+
+            public override void Close()
+            {
+                _inner.Close();
+                base.Close();
+            }
+        }
+
+        private static HttpRequestData ReadHttpHeaders(ref Stream stream, string remoteIp, bool isHttps, Stopwatch headerTimer, int maxTotalMs)
         {
             MemoryStream headerBuf = new MemoryStream();
-            byte[] one = new byte[1];
+            byte[] chunk = new byte[4096];
             int match = 0;
+            int headerEndInChunk = -1;
+            int chunkRead = 0;
             while (headerBuf.Length < 65536)
             {
                 int remaining = maxTotalMs - (int)headerTimer.ElapsedMilliseconds;
@@ -958,23 +1006,42 @@ namespace NexLink.Net
                 {
                     try { stream.ReadTimeout = Math.Max(50, remaining); } catch { }
                 }
-                int r = stream.Read(one, 0, 1);
+                int maxRead = (int)Math.Min(chunk.Length, 65536 - headerBuf.Length);
+                int r = stream.Read(chunk, 0, maxRead);
                 if (r <= 0) return null;
                 if (headerTimer.ElapsedMilliseconds > maxTotalMs) return null;
-                headerBuf.WriteByte(one[0]);
-                byte b = one[0];
-                if ((match == 0 && b == '\r') ||
-                    (match == 1 && b == '\n') ||
-                    (match == 2 && b == '\r') ||
-                    (match == 3 && b == '\n'))
+                chunkRead = r;
+                for (int i = 0; i < r; i++)
                 {
-                    match++;
-                    if (match == 4) break;
+                    byte b = chunk[i];
+                    if ((match == 0 && b == '\r') ||
+                        (match == 1 && b == '\n') ||
+                        (match == 2 && b == '\r') ||
+                        (match == 3 && b == '\n'))
+                    {
+                        match++;
+                        if (match == 4)
+                        {
+                            headerEndInChunk = i + 1;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        match = (b == '\r') ? 1 : 0;
+                    }
                 }
-                else
+                if (headerEndInChunk >= 0)
                 {
-                    match = (b == '\r') ? 1 : 0;
+                    headerBuf.Write(chunk, 0, headerEndInChunk);
+                    int leftover = chunkRead - headerEndInChunk;
+                    if (leftover > 0)
+                    {
+                        stream = new PrefixedStream(stream, chunk, headerEndInChunk, leftover);
+                    }
+                    break;
                 }
+                headerBuf.Write(chunk, 0, r);
             }
             if (match != 4) return null;
 
@@ -990,6 +1057,7 @@ namespace NexLink.Net
             req.RawUrl = reqLine[1];
             req.RemoteIp = remoteIp;
             req.IsLocal = remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1";
+            req.IsHttps = isHttps;
             req.Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             req.Query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1022,6 +1090,12 @@ namespace NexLink.Net
             return req;
         }
 
+        private static string SafeUnescape(string value)
+        {
+            try { return Uri.UnescapeDataString(value); }
+            catch (UriFormatException) { return value; }
+        }
+
         private static void ParseQueryString(string qs, Dictionary<string, string> target)
         {
             if (string.IsNullOrEmpty(qs)) return;
@@ -1032,13 +1106,13 @@ namespace NexLink.Net
                 int eq = pairs[i].IndexOf('=');
                 if (eq >= 0)
                 {
-                    string k = Uri.UnescapeDataString(pairs[i].Substring(0, eq).Replace('+', ' '));
-                    string v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Replace('+', ' '));
+                    string k = SafeUnescape(pairs[i].Substring(0, eq).Replace('+', ' '));
+                    string v = SafeUnescape(pairs[i].Substring(eq + 1).Replace('+', ' '));
                     target[k] = v;
                 }
                 else
                 {
-                    target[Uri.UnescapeDataString(pairs[i].Replace('+', ' '))] = "";
+                    target[SafeUnescape(pairs[i].Replace('+', ' '))] = "";
                 }
             }
         }
@@ -1089,12 +1163,54 @@ namespace NexLink.Net
                 return false;
             }
             string expectedHost = hostHeader.Trim();
-            int colon = expectedHost.LastIndexOf(':');
-            if (colon > 0 && !expectedHost.EndsWith("]"))
+            int expectedPort = -1;
+            if (expectedHost.StartsWith("[", StringComparison.Ordinal))
             {
-                expectedHost = expectedHost.Substring(0, colon);
+                int closeBracket = expectedHost.IndexOf(']');
+                if (closeBracket < 0) return false;
+                string portPart = expectedHost.Substring(closeBracket + 1);
+                expectedHost = expectedHost.Substring(0, closeBracket + 1);
+                if (portPart.StartsWith(":", StringComparison.Ordinal))
+                {
+                    if (!int.TryParse(portPart.Substring(1), out expectedPort)) return false;
+                }
+                else if (portPart.Length > 0)
+                {
+                    return false;
+                }
             }
-            return string.Equals(oriUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase);
+            else
+            {
+                int colon = expectedHost.LastIndexOf(':');
+                if (colon > 0)
+                {
+                    if (!int.TryParse(expectedHost.Substring(colon + 1), out expectedPort)) return false;
+                    expectedHost = expectedHost.Substring(0, colon);
+                }
+            }
+            string oriHost = oriUri.Host.Trim('[', ']');
+            string expHost = expectedHost.Trim('[', ']');
+            IPAddress oriIp, expIp;
+            bool hostMatch = (IPAddress.TryParse(oriHost, out oriIp) && IPAddress.TryParse(expHost, out expIp))
+                ? oriIp.Equals(expIp)
+                : string.Equals(oriHost, expHost, StringComparison.OrdinalIgnoreCase);
+            if (!hostMatch)
+            {
+                return false;
+            }
+            if (expectedPort > 0)
+            {
+                if (oriUri.Port != expectedPort) return false;
+            }
+            else if (!oriUri.IsDefaultPort)
+            {
+                return false;
+            }
+            if (req.IsHttps && !string.Equals(oriUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return true;
         }
 
         private static void WriteHttpResponse(Stream stream, HttpResponseData resp)
