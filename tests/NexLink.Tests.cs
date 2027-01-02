@@ -318,13 +318,19 @@ namespace NexLink.Tests
                 string resolved;
                 Check(!ft.TryResolveFilePath("received", "..\\..\\Windows\\win.ini", out resolved), "path-traversal-blocked");
 
-                // Received quota (default 20 GB allows 3 GB videos; custom quota enforced) & fail-closed on unexpected error
+                // Received + Shared quota with in-flight reservations & fail-closed
                 string errMsg;
                 ft.FreeSpaceProviderForTest = delegate { return 10L * 1024 * 1024 * 1024; };
                 Check(ft.CheckFreeSpace("received", 3L * 1024 * 1024 * 1024, out errMsg), "default-quota-allows-3gb-video", errMsg);
                 ft.MaxReceivedTotalBytes = 100;
                 ft.SaveFile("received", "a.bin", new byte[60]);
                 Check(!ft.CheckFreeSpace("received", 50, out errMsg), "received-quota-enforced", errMsg);
+                Check(!ft.CheckFreeSpace("shared", 50, out errMsg), "shared-quota-enforced", errMsg);
+                ft.MaxReceivedTotalBytes = 1000;
+                string upId1, upId2, upErr;
+                long off1, off2;
+                Check(ft.BeginChunkUpload("received", "u1", "s1", "f1.bin", 600, out upId1, out off1, out upErr), "chunk-upload-reserves-quota", upErr);
+                Check(!ft.BeginChunkUpload("received", "u2", "s2", "f2.bin", 600, out upId2, out off2, out upErr), "second-concurrent-chunk-blocked-by-reservation", upErr);
                 ft.MaxReceivedTotalBytes = 1024 * 1024;
                 ft.FreeSpaceProviderForTest = delegate { throw new InvalidOperationException("boom"); };
                 Check(!ft.CheckFreeSpace("received", 10, out errMsg), "check-free-space-fails-closed", errMsg);
@@ -343,6 +349,24 @@ namespace NexLink.Tests
             {
                 var h = new NexLinkHost(39886, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "web"), pinTmp, "1234");
                 Check(h.Pin.Length == 4, "initial-4-digit-pin-loaded");
+
+                // /api/tunnel/start with missing cloudflared must NOT rotate 4-digit PIN
+                var emptyTunnel = new TunnelManager(pinTmp);
+                var tunnelField = typeof(NexLinkHost).GetField("_tunnel", BindingFlags.NonPublic | BindingFlags.Instance);
+                var origTunnel = tunnelField.GetValue(h);
+                tunnelField.SetValue(h, emptyTunnel);
+                try
+                {
+                    var handleStart = typeof(NexLinkHost).GetMethod("HandleHttp", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var startReq = MkReq("POST", "/api/tunnel/start", "127.0.0.1", "127.0.0.1:39886", null, "nexlink_admin=" + h.AdminToken);
+                    var startResp = (HttpResponseData)handleStart.Invoke(h, new object[] { startReq });
+                    Check(Encoding.UTF8.GetString(startResp.Body).Contains("\"ok\":false") && h.Pin == "1234", "tunnel-missing-exe-keeps-pin");
+                }
+                finally
+                {
+                    tunnelField.SetValue(h, origTunnel);
+                }
+
                 MethodInfo ensure6 = typeof(NexLinkHost).GetMethod("EnsureSixDigitPinForTunnel", BindingFlags.NonPublic | BindingFlags.Instance);
                 bool rotated = (bool)ensure6.Invoke(h, null);
                 string upgradedPin = h.Pin;

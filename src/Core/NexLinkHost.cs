@@ -1771,6 +1771,13 @@ namespace NexLink.Core
 
             if (path == "/api/tunnel/start" && req.Method == "POST" && isLocal)
             {
+                string preErr;
+                if (!_tunnel.ValidateExecutable(out preErr))
+                {
+                    _audit.Add("warn", "Không mở được Tunnel Từ Xa", preErr);
+                    BroadcastAudit();
+                    return HttpResponseData.Json(200, new Dictionary<string, object> { { "ok", false }, { "error", preErr }, { "tunnel", BuildTunnelSnapshot() } });
+                }
                 SetPinPolicy(true);
                 EnsureSixDigitPinForTunnel();
                 bool ok = _tunnel.StartTunnel(_server.HttpPort, delegate(bool running, string pubUrl, string msg)

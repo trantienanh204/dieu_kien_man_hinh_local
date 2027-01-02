@@ -274,6 +274,7 @@ namespace NexLink.Core
             return string.IsNullOrEmpty(clean) ? Guid.NewGuid().ToString("N") : clean;
         }
 
+        private readonly object _quotaLock = new object();
         internal Func<long> FreeSpaceProviderForTest { get; set; }
         public long MaxReceivedTotalBytes { get; set; }
 
@@ -288,23 +289,42 @@ namespace NexLink.Core
             return sum;
         }
 
-        public bool CheckFreeSpace(string bucket, long bytesNeeded, out string error)
+        private long GetReservedRemainingBytes(string bucket, string excludeUploadId)
+        {
+            string partsDir = Path.Combine(GetBucketDir(bucket), ".parts");
+            if (!Directory.Exists(partsDir)) return 0;
+            long reserved = 0;
+            foreach (string metaPath in Directory.GetFiles(partsDir, "*.meta"))
+            {
+                string id = Path.GetFileNameWithoutExtension(metaPath);
+                if (!string.IsNullOrEmpty(excludeUploadId) && string.Equals(id, excludeUploadId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                long totalSize;
+                string fName;
+                if (!TryReadMeta(metaPath, out totalSize, out fName) || totalSize <= 0) continue;
+                string partPath = Path.Combine(partsDir, id + ".part");
+                long written = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                if (totalSize > written) reserved += (totalSize - written);
+            }
+            return reserved;
+        }
+
+        private bool CheckFreeSpaceCore(string bucket, long bytesNeeded, string excludeUploadId, out string error)
         {
             error = "";
             if (bytesNeeded <= 0) return true;
             try
             {
                 long quota = MaxReceivedTotalBytes > 0 ? MaxReceivedTotalBytes : 20L * 1024 * 1024 * 1024;
-                if (!string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase))
+                long used = GetDirectorySizeSafe(ReceivedDir) + GetDirectorySizeSafe(SharedDir);
+                long reserved = GetReservedRemainingBytes("received", bucket == "received" ? excludeUploadId : null) +
+                                GetReservedRemainingBytes("shared", bucket == "shared" ? excludeUploadId : null);
+                if (used + reserved + bytesNeeded > quota)
                 {
-                    long used = GetDirectorySizeSafe(ReceivedDir);
-                    if (used + bytesNeeded > quota)
-                    {
-                        error = string.Format("Vượt hạn mức thư mục nhận tệp ({0} MB / {1} MB).",
-                            Math.Round((used + bytesNeeded) / 1048576.0, 1),
-                            Math.Round(quota / 1048576.0, 1));
-                        return false;
-                    }
+                    error = string.Format("Vượt hạn mức lưu trữ ({0} MB / {1} MB).",
+                        Math.Round((used + reserved + bytesNeeded) / 1048576.0, 1),
+                        Math.Round(quota / 1048576.0, 1));
+                    return false;
                 }
 
                 long avail = -1;
@@ -342,6 +362,14 @@ namespace NexLink.Core
                 return false;
             }
             return true;
+        }
+
+        public bool CheckFreeSpace(string bucket, long bytesNeeded, out string error)
+        {
+            lock (_quotaLock)
+            {
+                return CheckFreeSpaceCore(bucket, bytesNeeded, null, out error);
+            }
         }
 
         public bool BeginChunkUpload(string bucket, string rawUploadId, string fileName, long totalSize, out string uploadId, out long resumeOffset, out string error)
@@ -428,9 +456,12 @@ namespace NexLink.Core
                         if (fi.Length >= 0 && fi.Length <= totalSize)
                         {
                             long remainingNeeded = totalSize - fi.Length;
-                            if (!CheckFreeSpace(bucket, remainingNeeded, out error))
+                            lock (_quotaLock)
                             {
-                                return false;
+                                if (!CheckFreeSpaceCore(bucket, remainingNeeded, uploadId, out error))
+                                {
+                                    return false;
+                                }
                             }
                             resumeOffset = fi.Length;
                             uploadToken = string.IsNullOrEmpty(existingToken) ? uploadToken : existingToken;
@@ -448,21 +479,24 @@ namespace NexLink.Core
                 metaPath = Path.Combine(partsDir, uploadId + ".meta");
             }
 
-            if (!CheckFreeSpace(bucket, totalSize, out error))
+            lock (_quotaLock)
             {
-                return false;
-            }
+                if (!CheckFreeSpaceCore(bucket, totalSize, uploadId, out error))
+                {
+                    return false;
+                }
 
-            try
-            {
-                using (FileStream fs = new FileStream(partPath, FileMode.CreateNew, FileAccess.Write)) { }
-                File.WriteAllText(metaPath, totalSize + "\n" + safeName + "\n" + cleanSender + "\n" + uploadToken, Encoding.UTF8);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = "Không thể khởi tạo tệp tạm: " + ex.Message;
-                return false;
+                try
+                {
+                    using (FileStream fs = new FileStream(partPath, FileMode.CreateNew, FileAccess.Write)) { }
+                    File.WriteAllText(metaPath, totalSize + "\n" + safeName + "\n" + cleanSender + "\n" + uploadToken, Encoding.UTF8);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = "Không thể khởi tạo tệp tạm: " + ex.Message;
+                    return false;
+                }
             }
         }
 

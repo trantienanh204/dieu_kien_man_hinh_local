@@ -187,7 +187,12 @@ namespace NexLink.Core
             if (!_initialized || _captureClient == null) return null;
 
             uint packetSize;
-            if (_captureClient.GetNextPacketSize(out packetSize) != 0 || packetSize == 0)
+            if (_captureClient.GetNextPacketSize(out packetSize) != 0)
+            {
+                Dispose();
+                return null;
+            }
+            if (packetSize == 0)
             {
                 return null;
             }
@@ -222,7 +227,11 @@ namespace NexLink.Core
                         _captureClient.ReleaseBuffer(numFrames);
                     }
 
-                    if (_captureClient.GetNextPacketSize(out packetSize) != 0) break;
+                    if (_captureClient.GetNextPacketSize(out packetSize) != 0)
+                    {
+                        Dispose();
+                        break;
+                    }
                 }
 
                 byte[] result = ms.ToArray();

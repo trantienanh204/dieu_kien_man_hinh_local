@@ -138,22 +138,34 @@ namespace NexLink.Core
             return false;
         }
 
-        public bool StartTunnel(int localPort, TunnelStatusCallback onUpdate)
+        public bool ValidateExecutable(out string error)
         {
+            error = "";
             string exe = FindCloudflared();
             if (string.IsNullOrEmpty(exe))
             {
-                _hasError = true;
-                _statusMessage = "Chưa có cloudflared.exe. Hãy bấm Tải cloudflared tự động.";
+                error = "Chưa có cloudflared.exe. Hãy bấm Tải cloudflared tự động.";
                 return false;
             }
             string sigErr;
             if (!VerifyCloudflareSignature(exe, out sigErr))
             {
-                _hasError = true;
-                _statusMessage = "Từ chối chạy cloudflared.exe: " + sigErr;
+                error = "Từ chối chạy cloudflared.exe: " + sigErr;
                 return false;
             }
+            return true;
+        }
+
+        public bool StartTunnel(int localPort, TunnelStatusCallback onUpdate)
+        {
+            string valErr;
+            if (!ValidateExecutable(out valErr))
+            {
+                _hasError = true;
+                _statusMessage = valErr;
+                return false;
+            }
+            string exe = FindCloudflared();
             int sessionId;
             Process startedProc;
             lock (_lock)
