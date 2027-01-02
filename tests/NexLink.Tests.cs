@@ -331,6 +331,12 @@ namespace NexLink.Tests
                 long off1, off2;
                 Check(ft.BeginChunkUpload("received", "u1", "s1", "f1.bin", 600, out upId1, out off1, out upErr), "chunk-upload-reserves-quota", upErr);
                 Check(!ft.BeginChunkUpload("received", "u2", "s2", "f2.bin", 600, out upId2, out off2, out upErr), "second-concurrent-chunk-blocked-by-reservation", upErr);
+                // Resuming with mixed-case bucket name "Received" must not double-count u1
+                Check(ft.BeginChunkUpload("Received", "u1", "s1", "f1.bin", 600, out upId1, out off1, out upErr), "resume-mixed-case-bucket-ok", upErr);
+                // Stale (>10 min) abandoned partial upload releases its quota reservation
+                string stalePart = Path.Combine(ft.ReceivedDir, ".parts", "u1.part");
+                File.SetLastWriteTimeUtc(stalePart, DateTime.UtcNow.AddMinutes(-11));
+                Check(ft.BeginChunkUpload("received", "u3", "s3", "f3.bin", 600, out upId2, out off2, out upErr), "stale-upload-releases-quota", upErr);
                 ft.MaxReceivedTotalBytes = 1024 * 1024;
                 ft.FreeSpaceProviderForTest = delegate { throw new InvalidOperationException("boom"); };
                 Check(!ft.CheckFreeSpace("received", 10, out errMsg), "check-free-space-fails-closed", errMsg);

@@ -303,7 +303,9 @@ namespace NexLink.Core
                 string fName;
                 if (!TryReadMeta(metaPath, out totalSize, out fName) || totalSize <= 0) continue;
                 string partPath = Path.Combine(partsDir, id + ".part");
-                long written = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                FileInfo part = new FileInfo(partPath);
+                if (!part.Exists || DateTime.UtcNow - part.LastWriteTimeUtc > TimeSpan.FromMinutes(10)) continue;
+                long written = part.Length;
                 if (totalSize > written) reserved += (totalSize - written);
             }
             return reserved;
@@ -317,8 +319,9 @@ namespace NexLink.Core
             {
                 long quota = MaxReceivedTotalBytes > 0 ? MaxReceivedTotalBytes : 20L * 1024 * 1024 * 1024;
                 long used = GetDirectorySizeSafe(ReceivedDir) + GetDirectorySizeSafe(SharedDir);
-                long reserved = GetReservedRemainingBytes("received", bucket == "received" ? excludeUploadId : null) +
-                                GetReservedRemainingBytes("shared", bucket == "shared" ? excludeUploadId : null);
+                bool isShared = string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase);
+                long reserved = GetReservedRemainingBytes("received", isShared ? null : excludeUploadId) +
+                                GetReservedRemainingBytes("shared", isShared ? excludeUploadId : null);
                 if (used + reserved + bytesNeeded > quota)
                 {
                     error = string.Format("Vượt hạn mức lưu trữ ({0} MB / {1} MB).",
