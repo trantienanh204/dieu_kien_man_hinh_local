@@ -825,7 +825,8 @@ namespace NexLink.Net
                     }
                 }
 
-                if (payloadLen > 32 * 1024 * 1024)
+                long maxWsPayload = client.IsReadOnly ? 64L * 1024 : 32L * 1024 * 1024;
+                if (payloadLen < 0 || payloadLen > maxWsPayload)
                 {
                     break;
                 }
@@ -867,7 +868,7 @@ namespace NexLink.Net
                 {
                     if (fragmented != null)
                     {
-                        if (fragmented.Length + payload.Length > 32L * 1024 * 1024)
+                        if (fragmented.Length + payload.Length > maxWsPayload)
                         {
                             fragmented.Dispose();
                             fragmented = null;
@@ -892,7 +893,7 @@ namespace NexLink.Net
                         fragmented.Dispose();
                         fragmented = null;
                     }
-                    if (payload.Length > 32 * 1024 * 1024)
+                    if (payload.Length > maxWsPayload)
                     {
                         break;
                     }

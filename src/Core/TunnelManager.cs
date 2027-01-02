@@ -147,6 +147,13 @@ namespace NexLink.Core
                 _statusMessage = "Chưa có cloudflared.exe. Hãy bấm Tải cloudflared tự động.";
                 return false;
             }
+            string sigErr;
+            if (!VerifyCloudflareSignature(exe, out sigErr))
+            {
+                _hasError = true;
+                _statusMessage = "Từ chối chạy cloudflared.exe: " + sigErr;
+                return false;
+            }
             int sessionId;
             Process startedProc;
             lock (_lock)

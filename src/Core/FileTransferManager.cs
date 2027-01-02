@@ -275,6 +275,18 @@ namespace NexLink.Core
         }
 
         internal Func<long> FreeSpaceProviderForTest { get; set; }
+        public long MaxReceivedTotalBytes { get; set; }
+
+        private static long GetDirectorySizeSafe(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+            long sum = 0;
+            foreach (FileInfo f in new DirectoryInfo(dir).GetFiles("*", SearchOption.AllDirectories))
+            {
+                sum += f.Length;
+            }
+            return sum;
+        }
 
         public bool CheckFreeSpace(string bucket, long bytesNeeded, out string error)
         {
@@ -282,6 +294,19 @@ namespace NexLink.Core
             if (bytesNeeded <= 0) return true;
             try
             {
+                long quota = MaxReceivedTotalBytes > 0 ? MaxReceivedTotalBytes : 2L * 1024 * 1024 * 1024;
+                if (!string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase))
+                {
+                    long used = GetDirectorySizeSafe(ReceivedDir);
+                    if (used + bytesNeeded > quota)
+                    {
+                        error = string.Format("Vượt hạn mức thư mục nhận tệp ({0} MB / {1} MB).",
+                            Math.Round((used + bytesNeeded) / 1048576.0, 1),
+                            Math.Round(quota / 1048576.0, 1));
+                        return false;
+                    }
+                }
+
                 long avail = -1;
                 if (FreeSpaceProviderForTest != null)
                 {
@@ -311,7 +336,11 @@ namespace NexLink.Core
                 error = "Không có quyền truy cập thư mục lưu tệp.";
                 return false;
             }
-            catch { }
+            catch
+            {
+                error = "Không thể xác minh dung lượng trống để lưu tệp.";
+                return false;
+            }
             return true;
         }
 

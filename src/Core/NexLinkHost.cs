@@ -335,6 +335,28 @@ namespace NexLink.Core
             return saved ? next : null;
         }
 
+        private bool EnsureSixDigitPinForTunnel()
+        {
+            bool rotated = false;
+            lock (_stateLock)
+            {
+                if (string.IsNullOrEmpty(_pin) || _pin.Length < 6 || string.IsNullOrEmpty(_viewerPin) || _viewerPin.Length < 6)
+                {
+                    string next;
+                    do { next = GenerateCryptoPin(_pin); } while (next == _viewerPin);
+                    ReplacePinLocked(next);
+                    rotated = true;
+                }
+            }
+            if (rotated)
+            {
+                _server.DisconnectAllMobiles();
+                _audit.Add("info", "Tự động nâng PIN lên 6 số", "Bắt buộc khi mở Tunnel từ xa");
+                BroadcastAudit();
+            }
+            return rotated;
+        }
+
         private void SetPinPolicy(bool required, string fixedPin = null)
         {
             bool revoke;
@@ -1750,6 +1772,7 @@ namespace NexLink.Core
             if (path == "/api/tunnel/start" && req.Method == "POST" && isLocal)
             {
                 SetPinPolicy(true);
+                EnsureSixDigitPinForTunnel();
                 bool ok = _tunnel.StartTunnel(_server.HttpPort, delegate(bool running, string pubUrl, string msg)
                 {
                     if (!string.IsNullOrEmpty(pubUrl))
@@ -3486,6 +3509,7 @@ namespace NexLink.Core
             _streamer.InvalidateLastFrame();
 
             SetPinPolicy(_tunnel.Running || s.PinRequired, s.KeepFixedPin ? s.FixedPin : null);
+            if (_tunnel.Running) EnsureSixDigitPinForTunnel();
             _keepAwake = s.KeepAwake;
             _proximityLock = s.ProximityLock;
             _proximityDelaySec = s.ProximityDelaySec;
@@ -3713,6 +3737,8 @@ namespace NexLink.Core
             if (!string.IsNullOrEmpty(pwrAction)) return VoiceError("Hãy dùng nút nguồn để xác nhận thao tác.");
             if (!string.IsNullOrEmpty(keyCombo) && !AllowedAiKeyCombos.Contains(keyCombo))
                 return VoiceError("Tổ hợp phím AI đề xuất không nằm trong danh sách an toàn.");
+            if (typeText.Length > 500)
+                return VoiceError("Nội dung AI muốn gõ quá dài (tối đa 500 ký tự).");
 
             var parts = new List<string>();
             if (!string.IsNullOrEmpty(openUrl)) parts.Add("Mở URL: " + openUrl);
@@ -3743,6 +3769,8 @@ namespace NexLink.Core
             if (!string.IsNullOrEmpty(pwrAction)) return VoiceError("Hãy dùng nút nguồn để xác nhận thao tác.");
             if (!string.IsNullOrEmpty(keyCombo) && !AllowedAiKeyCombos.Contains(keyCombo))
                 return VoiceError("Tổ hợp phím AI đề xuất không nằm trong danh sách an toàn.");
+            if (typeText.Length > 500)
+                return VoiceError("Nội dung AI muốn gõ quá dài (tối đa 500 ký tự).");
             if (!string.IsNullOrEmpty(openUrl) && !TryOpenSafeUrl(openUrl)) return VoiceError("Không thể mở liên kết.");
             if (!string.IsNullOrEmpty(keyCombo) && !InputInjector.SendKeyCombo(keyCombo)) return VoiceError("Không gửi được phím.");
             if (!string.IsNullOrEmpty(typeText) && !InputInjector.TypeUnicodeText(typeText)) return VoiceError("Không nhập được nội dung.");

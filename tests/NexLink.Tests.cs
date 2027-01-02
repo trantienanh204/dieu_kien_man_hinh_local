@@ -317,8 +317,71 @@ namespace NexLink.Tests
                 var ft = new FileTransferManager(ftTmp);
                 string resolved;
                 Check(!ft.TryResolveFilePath("received", "..\\..\\Windows\\win.ini", out resolved), "path-traversal-blocked");
+
+                // Received quota & fail-closed on unexpected error
+                string errMsg;
+                ft.MaxReceivedTotalBytes = 100;
+                ft.SaveFile("received", "a.bin", new byte[60]);
+                Check(!ft.CheckFreeSpace("received", 50, out errMsg), "received-quota-enforced", errMsg);
+                ft.MaxReceivedTotalBytes = 1024 * 1024;
+                ft.FreeSpaceProviderForTest = delegate { throw new InvalidOperationException("boom"); };
+                Check(!ft.CheckFreeSpace("received", 10, out errMsg), "check-free-space-fails-closed", errMsg);
             }
             finally { try { Directory.Delete(ftTmp, true); } catch { } }
+
+            // ADB serial validation & newline stripping
+            Check(AdbBridge.IsValidSerial("emulator-5554") && AdbBridge.IsValidSerial("192.168.1.5:5555"), "adb-valid-serials-accepted");
+            Check(!AdbBridge.IsValidSerial("abc\" && whoami"), "adb-injection-serial-rejected");
+            Check(!AdbBridge.EscapeAdbInputText("hi\r\nthere").Contains("\r") && !AdbBridge.EscapeAdbInputText("hi\r\nthere").Contains("\n"), "adb-escape-strips-crlf");
+
+            // 4-digit fixed PIN auto-upgraded to 6 digits when starting tunnel
+            string pinTmp = Path.Combine(Path.GetTempPath(), "nexlink_tpin_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(pinTmp);
+            try
+            {
+                var h = new NexLinkHost(39886, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "web"), pinTmp, "1234");
+                Check(h.Pin.Length == 4, "initial-4-digit-pin-loaded");
+                MethodInfo ensure6 = typeof(NexLinkHost).GetMethod("EnsureSixDigitPinForTunnel", BindingFlags.NonPublic | BindingFlags.Instance);
+                bool rotated = (bool)ensure6.Invoke(h, null);
+                Check(rotated && h.Pin.Length == 6, "tunnel-upgrades-4-digit-pin-to-6", "len=" + h.Pin.Length);
+
+                // AI typeText > 500 chars rejected
+                MethodInfo execAi = typeof(NexLinkHost).GetMethod("ExecuteValidatedAiAction", BindingFlags.NonPublic | BindingFlags.Instance);
+                var tooLong = new Dictionary<string, object> { { "summary", "long" }, { "typeText", new string('a', 501) } };
+                var longRes = (Dictionary<string, object>)execAi.Invoke(h, new object[] { tooLong });
+                Check(!(bool)longRes["ok"], "ai-type-text-over-500-rejected");
+
+                h.Stop();
+            }
+            finally { try { Directory.Delete(pinTmp, true); } catch { } }
+
+            // Viewer WS frame > 64 KB rejected
+            var wsClient = new WsClient { IsReadOnly = true, IsAuthenticated = true, NetStream = Stream.Null, WriteLock = new object() };
+            MethodInfo readWs = typeof(HttpWebSocketServer).GetMethod("ReadWebSocketLoop", BindingFlags.NonPublic | BindingFlags.Instance);
+            var srvField = typeof(HttpWebSocketServer).GetField("_running", BindingFlags.NonPublic | BindingFlags.Instance);
+            var dummySrv = new HttpWebSocketServer(39887);
+            srvField.SetValue(dummySrv, true);
+            byte[] bigHeader = new byte[] { 0x82, 0x7E, 0x01, 0x00 }; // wait: 0x0100 = 256 bytes; use 127 + 65537
+            bigHeader = new byte[] { 0x82, 0x7F, 0, 0, 0, 0, 0, 0x01, 0x00, 0x01 };
+            using (var ms = new MemoryStream(bigHeader))
+            {
+                bool callbackFired = false;
+                dummySrv.OnWsBinary = delegate { callbackFired = true; };
+                readWs.Invoke(dummySrv, new object[] { wsClient, ms });
+                Check(!callbackFired, "ws-viewer-frame-over-64kb-rejected");
+            }
+            byte[] negHeader = new byte[] { 0x82, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0x01 };
+            using (var msNeg = new MemoryStream(negHeader))
+            {
+                bool callbackFired = false;
+                dummySrv.OnWsBinary = delegate { callbackFired = true; };
+                readWs.Invoke(dummySrv, new object[] { wsClient, msNeg });
+                Check(!callbackFired, "ws-negative-length-rejected");
+            }
+
+            // mobile.js download link no longer appends &pin=
+            string mobileJs = File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "web", "mobile.js"));
+            Check(!mobileJs.Contains("/api/files/download?bucket=shared&name=\" + encodeURIComponent(f.Name) + \"&pin="), "mobile-download-no-pin-query");
         }
 
         public static int Main()

@@ -1201,7 +1201,7 @@
           row.className = "m-file-row";
           row.innerHTML = "<span></span><a class='m-btn m-btn-glass'>Tải về</a>";
           row.querySelector("span").textContent = f.Name;
-          row.querySelector("a").href = "/api/files/download?bucket=shared&name=" + encodeURIComponent(f.Name) + "&pin=" + encodeURIComponent(pin);
+          row.querySelector("a").href = "/api/files/download?bucket=shared&name=" + encodeURIComponent(f.Name);
           els.mobileSharedList.appendChild(row);
         });
       }).catch(function (err) {

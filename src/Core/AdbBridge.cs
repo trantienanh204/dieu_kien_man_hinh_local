@@ -658,7 +658,10 @@ namespace NexLink.Core
         {
             string adbPath = FindExecutable("adb.exe");
             if (string.IsNullOrEmpty(adbPath) || string.IsNullOrEmpty(url)) return false;
-            string safe = QuoteShellPath(url.Trim());
+            string cleaned = url.Replace("\r", "").Replace("\n", "").Trim();
+            if (!cleaned.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !cleaned.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return false;
+            string safe = QuoteShellPath(cleaned);
             return ExecuteInput(adbPath, SerialArg(serial) + "shell am start -a android.intent.action.VIEW -d \"" + safe + "\"");
         }
 
@@ -669,6 +672,7 @@ namespace NexLink.Core
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
+                if (c == '\r' || c == '\n' || c == '\0') continue;
                 if (c == ' ') sb.Append("%s");
                 else if ("\\&|;()<>*$`'\"".IndexOf(c) >= 0) sb.Append('\\').Append(c);
                 else sb.Append(c);
@@ -1025,9 +1029,16 @@ namespace NexLink.Core
             }
         }
 
+        public static bool IsValidSerial(string serial)
+        {
+            return !string.IsNullOrEmpty(serial) && Regex.IsMatch(serial, @"^[A-Za-z0-9._:\-]+$");
+        }
+
         private static string SerialArg(string serial)
         {
-            return string.IsNullOrEmpty(serial) ? "" : string.Format("-s \"{0}\" ", serial);
+            if (string.IsNullOrEmpty(serial)) return "";
+            if (!IsValidSerial(serial)) throw new ArgumentException("ADB serial không hợp lệ.");
+            return string.Format("-s \"{0}\" ", serial);
         }
 
         private static bool ExecuteInput(string exe, string args)
