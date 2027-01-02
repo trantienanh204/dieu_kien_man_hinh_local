@@ -318,8 +318,10 @@ namespace NexLink.Tests
                 string resolved;
                 Check(!ft.TryResolveFilePath("received", "..\\..\\Windows\\win.ini", out resolved), "path-traversal-blocked");
 
-                // Received quota & fail-closed on unexpected error
+                // Received quota (default 20 GB allows 3 GB videos; custom quota enforced) & fail-closed on unexpected error
                 string errMsg;
+                ft.FreeSpaceProviderForTest = delegate { return 10L * 1024 * 1024 * 1024; };
+                Check(ft.CheckFreeSpace("received", 3L * 1024 * 1024 * 1024, out errMsg), "default-quota-allows-3gb-video", errMsg);
                 ft.MaxReceivedTotalBytes = 100;
                 ft.SaveFile("received", "a.bin", new byte[60]);
                 Check(!ft.CheckFreeSpace("received", 50, out errMsg), "received-quota-enforced", errMsg);
@@ -329,12 +331,12 @@ namespace NexLink.Tests
             }
             finally { try { Directory.Delete(ftTmp, true); } catch { } }
 
-            // ADB serial validation & newline stripping
-            Check(AdbBridge.IsValidSerial("emulator-5554") && AdbBridge.IsValidSerial("192.168.1.5:5555"), "adb-valid-serials-accepted");
+            // ADB serial validation (USB, Wi-Fi IPv4, IPv6 brackets) & newline stripping
+            Check(AdbBridge.IsValidSerial("emulator-5554") && AdbBridge.IsValidSerial("192.168.1.5:5555") && AdbBridge.IsValidSerial("[fe80::1]:5555"), "adb-valid-serials-accepted");
             Check(!AdbBridge.IsValidSerial("abc\" && whoami"), "adb-injection-serial-rejected");
             Check(!AdbBridge.EscapeAdbInputText("hi\r\nthere").Contains("\r") && !AdbBridge.EscapeAdbInputText("hi\r\nthere").Contains("\n"), "adb-escape-strips-crlf");
 
-            // 4-digit fixed PIN auto-upgraded to 6 digits when starting tunnel
+            // 4-digit fixed PIN auto-upgraded to 6 digits when starting tunnel, and NOT re-rotated on repeated settings saves
             string pinTmp = Path.Combine(Path.GetTempPath(), "nexlink_tpin_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(pinTmp);
             try
@@ -343,7 +345,29 @@ namespace NexLink.Tests
                 Check(h.Pin.Length == 4, "initial-4-digit-pin-loaded");
                 MethodInfo ensure6 = typeof(NexLinkHost).GetMethod("EnsureSixDigitPinForTunnel", BindingFlags.NonPublic | BindingFlags.Instance);
                 bool rotated = (bool)ensure6.Invoke(h, null);
-                Check(rotated && h.Pin.Length == 6, "tunnel-upgrades-4-digit-pin-to-6", "len=" + h.Pin.Length);
+                string upgradedPin = h.Pin;
+                Check(rotated && upgradedPin.Length == 6, "tunnel-upgrades-4-digit-pin-to-6", "len=" + upgradedPin.Length);
+
+                // Simulate Tunnel running with KeepFixedPin=true & FixedPin="1234"; saving settings must NOT rotate PIN again
+                var tunnelObj = typeof(NexLinkHost).GetField("_tunnel", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(h);
+                var runningField = tunnelObj.GetType().GetField("_running", BindingFlags.NonPublic | BindingFlags.Instance);
+                var procField = tunnelObj.GetType().GetField("_proc", BindingFlags.NonPublic | BindingFlags.Instance);
+                runningField.SetValue(tunnelObj, true);
+                procField.SetValue(tunnelObj, System.Diagnostics.Process.GetCurrentProcess());
+                try
+                {
+                    MethodInfo applySettings = typeof(NexLinkHost).GetMethod("ApplySettingsSnapshot", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var cfg = new AppSettingsData { KeepFixedPin = true, FixedPin = "1234", PinRequired = true };
+                    applySettings.Invoke(h, new object[] { cfg });
+                    applySettings.Invoke(h, new object[] { cfg });
+                    applySettings.Invoke(h, new object[] { cfg });
+                    Check(h.Pin == upgradedPin, "tunnel-keeps-6-digit-pin-across-saves", "pin=" + h.Pin);
+                }
+                finally
+                {
+                    runningField.SetValue(tunnelObj, false);
+                    procField.SetValue(tunnelObj, null);
+                }
 
                 // AI typeText > 500 chars rejected
                 MethodInfo execAi = typeof(NexLinkHost).GetMethod("ExecuteValidatedAiAction", BindingFlags.NonPublic | BindingFlags.Instance);

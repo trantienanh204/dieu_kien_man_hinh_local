@@ -3508,7 +3508,14 @@ namespace NexLink.Core
             _streamer.FocusActiveWindow = s.FocusActiveWindow;
             _streamer.InvalidateLastFrame();
 
-            SetPinPolicy(_tunnel.Running || s.PinRequired, s.KeepFixedPin ? s.FixedPin : null);
+            string fixedPin = s.KeepFixedPin ? s.FixedPin : null;
+            if (_tunnel.Running && fixedPin != null && fixedPin.Length < 6)
+            {
+                fixedPin = null;
+                _audit.Add("warn", "Bỏ qua PIN cố định < 6 số", "Đang mở Tunnel từ xa nên giữ PIN 6 số hiện tại");
+                BroadcastAudit();
+            }
+            SetPinPolicy(_tunnel.Running || s.PinRequired, fixedPin);
             if (_tunnel.Running) EnsureSixDigitPinForTunnel();
             _keepAwake = s.KeepAwake;
             _proximityLock = s.ProximityLock;

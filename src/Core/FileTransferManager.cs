@@ -294,7 +294,7 @@ namespace NexLink.Core
             if (bytesNeeded <= 0) return true;
             try
             {
-                long quota = MaxReceivedTotalBytes > 0 ? MaxReceivedTotalBytes : 2L * 1024 * 1024 * 1024;
+                long quota = MaxReceivedTotalBytes > 0 ? MaxReceivedTotalBytes : 20L * 1024 * 1024 * 1024;
                 if (!string.Equals(bucket, "shared", StringComparison.OrdinalIgnoreCase))
                 {
                     long used = GetDirectorySizeSafe(ReceivedDir);

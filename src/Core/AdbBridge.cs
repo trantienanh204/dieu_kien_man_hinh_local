@@ -1031,7 +1031,7 @@ namespace NexLink.Core
 
         public static bool IsValidSerial(string serial)
         {
-            return !string.IsNullOrEmpty(serial) && Regex.IsMatch(serial, @"^[A-Za-z0-9._:\-]+$");
+            return !string.IsNullOrEmpty(serial) && Regex.IsMatch(serial, @"^[A-Za-z0-9._:\-\[\]]+$");
         }
 
         private static string SerialArg(string serial)
